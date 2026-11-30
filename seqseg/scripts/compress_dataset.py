@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Losslessly compress the files in a SeqSeg dataset folder, in place.
+
+Walks ``--path`` recursively (``images/``, ``truths/``, ``centerlines/``,
+``surfaces/``, nested datasets, and so on) and rewrites each file it knows how
+to compress. File names and extensions stay the same by default, so
+``-img_ext`` and ``seeds.json`` keep working.
+
+    .mha / .nrrd     rewritten with zlib / gzip compression (SimpleITK)
+    .vtp / .vtu      rewritten as raw appended binary with zlib (VTK)
+    .nii             gzipped to .nii.gz, only with ``--nii-to-gz`` (renames!)
+    .nii.gz          already compressed; touched only with ``--downcast``
+
+``--downcast`` also stores image voxels in the smallest integer type that
+holds them exactly (for example float32 labels -> uint8, float32 CT -> int16).
+Values do not change, but the pixel type read back does.
+
+Every rewrite goes to a hidden temp file next to the original, is read back
+and compared with the original (voxels, spacing, origin, direction, or points,
+cells and arrays), and replaces the original only if it matches and is smaller.
+
+Examples::
+
+    python -m seqseg.scripts.compress_dataset --path /data/aorta_ct --dry-run
+    python -m seqseg.scripts.compress_dataset --path /data/aorta_ct
+    python -m seqseg.scripts.compress_dataset --path /data --downcast --num-cores 8
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import os
+import re
+import shutil
+import sys
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+TMP_TAG = ".compress-tmp"
+IMAGE_EXTS = (".mha", ".nrrd", ".nii.gz", ".nii")
+MESH_EXTS = (".vtp", ".vtu")
+INT_TYPES = (np.uint8, np.int8, np.uint16, np.int16, np.uint32, np.int32)
+
+
+@dataclass
+class Result:
+    path: str
+    status: str  # compressed | skipped | failed
+    before: int = 0
+    after: int = 0
+    note: str = ""
+    new_path: str | None = None
+
+
+def file_ext(path: Path) -> str:
+    name = path.name.lower()
+    for ext in IMAGE_EXTS + MESH_EXTS:
+        if name.endswith(ext):
+            return ext
+    return ""
+
+
+def tmp_path_for(path: Path, ext: str) -> Path:
+    stem = path.name[: -len(ext)]
+    return path.with_name(f".{stem}{TMP_TAG}{ext}")
+
+
+def read_head(path: Path, n: int = 4096) -> str:
+    with open(path, "rb") as f:
+        return f.read(n).decode("latin-1")
+
+
+def is_compressed(path: Path, ext: str) -> bool:
+    """Cheap header check, without reading the data."""
+    if ext == ".nii.gz":
+        return True
+    if ext == ".nii":
+        return False
+    head = read_head(path)
+    if ext == ".mha":
+        return re.search(r"CompressedData\s*=\s*True", head, re.I) is not None
+    if ext == ".nrrd":
+        m = re.search(r"^encoding:\s*(\S+)", head, re.M | re.I)
+        return m is not None and m.group(1).lower() in ("gzip", "gz", "bzip2", "bz2")
+    if ext in MESH_EXTS:
+        # Done only if zlib-compressed raw appended data (VTK's default is base64).
+        return 'compressor="' in head and appended_encoding(path) == "raw"
+    return True
+
+
+def appended_encoding(path: Path) -> str | None:
+    """Encoding of the ``<AppendedData>`` block, or None if there is none."""
+    with open(path, "rb") as f:
+        chunk = f.read(1 << 20).decode("latin-1")
+    m = re.search(r'<AppendedData\s+encoding="(\w+)"', chunk)
+    return m.group(1) if m else None
+
+
+def smallest_int_dtype(arr: np.ndarray):
+    """Smallest integer dtype that holds ``arr`` exactly, else None."""
+    if arr.size == 0:
+        return None
+    if np.issubdtype(arr.dtype, np.floating):
+        if not np.all(np.isfinite(arr)) or not np.array_equal(arr, np.round(arr)):
+            return None
+    elif not np.issubdtype(arr.dtype, np.integer):
+        return None
+    lo, hi = arr.min(), arr.max()
+    for dt in INT_TYPES:
+        info = np.iinfo(dt)
+        if info.min <= lo and hi <= info.max:
+            if np.dtype(dt).itemsize < arr.dtype.itemsize or np.issubdtype(arr.dtype, np.floating):
+                return dt
+            return None
+    return None
+
+
+# --------------------------------------------------------------------------- images
+
+
+def same_geometry(a, b, tol: float = 1e-6) -> bool:
+    return (
+        a.GetSize() == b.GetSize()
+        and a.GetNumberOfComponentsPerPixel() == b.GetNumberOfComponentsPerPixel()
+        and np.allclose(a.GetSpacing(), b.GetSpacing(), rtol=tol, atol=tol)
+        and np.allclose(a.GetOrigin(), b.GetOrigin(), rtol=tol, atol=tol)
+        and np.allclose(a.GetDirection(), b.GetDirection(), rtol=tol, atol=tol)
+    )
+
+
+def compress_image(path: Path, tmp: Path, downcast: bool, level: int, already: bool) -> str | None:
+    """Write a compressed (and maybe downcast) copy to ``tmp``; return a note.
+
+    Returns None, writing nothing, when the file is already compressed and
+    downcasting would not change its pixel type.
+    """
+    import SimpleITK as sitk
+
+    img = sitk.ReadImage(str(path))
+    arr = sitk.GetArrayViewFromImage(img)
+    out = img
+    note = ""
+    if downcast and img.GetNumberOfComponentsPerPixel() == 1:
+        dt = smallest_int_dtype(arr)
+        if dt is not None:
+            new = sitk.GetImageFromArray(arr.astype(dt))
+            new.CopyInformation(img)
+            for k in img.GetMetaDataKeys():
+                new.SetMetaData(k, img.GetMetaData(k))
+            out = new
+            note = f"{arr.dtype}->{np.dtype(dt).name}"
+    if already and not note:
+        return None
+
+    sitk.WriteImage(out, str(tmp), useCompression=True, compressionLevel=level)
+
+    back = sitk.ReadImage(str(tmp))
+    if not same_geometry(img, back):
+        raise ValueError("geometry changed on read-back")
+    if not np.array_equal(arr, sitk.GetArrayViewFromImage(back)):
+        raise ValueError("voxel values changed on read-back")
+    return note
+
+
+def gzip_nii(path: Path, level: int) -> tuple[Path, Path]:
+    """Byte-exact gzip of a .nii; return (temp path, final .nii.gz path)."""
+    final = path.with_name(path.name + ".gz")
+    if final.exists():
+        raise FileExistsError(f"{final.name} already exists")
+    tmp = tmp_path_for(final, ".nii.gz")
+    lvl = 6 if level < 0 else level
+    with open(path, "rb") as src, gzip.open(tmp, "wb", compresslevel=lvl) as dst:
+        shutil.copyfileobj(src, dst, 1 << 24)
+    with open(path, "rb") as a, gzip.open(tmp, "rb") as b:
+        while True:
+            x, y = a.read(1 << 24), b.read(1 << 24)
+            if x != y:
+                raise ValueError("gzip read-back differs")
+            if not x:
+                break
+    return tmp, final
+
+
+# --------------------------------------------------------------------------- meshes
+
+
+def _vtk_io(ext: str):
+    import vtk
+
+    if ext == ".vtp":
+        return vtk.vtkXMLPolyDataReader, vtk.vtkXMLPolyDataWriter
+    return vtk.vtkXMLUnstructuredGridReader, vtk.vtkXMLUnstructuredGridWriter
+
+
+def _read_mesh(path: Path, ext: str):
+    reader_cls, _ = _vtk_io(ext)
+    r = reader_cls()
+    r.SetFileName(str(path))
+    r.Update()
+    return r.GetOutput()
+
+
+def _cell_arrays(data, ext: str) -> list[np.ndarray]:
+    import vtk
+    from vtk.util.numpy_support import vtk_to_numpy as v2n
+
+    out = []
+    if ext == ".vtp":
+        cas = [data.GetVerts(), data.GetLines(), data.GetPolys(), data.GetStrips()]
+    else:
+        cas = [data.GetCells()]
+        types = data.GetCellTypesArray()
+        out.append(v2n(types) if types is not None else np.empty(0))
+    for ca in cas:
+        ids = vtk.vtkIdTypeArray()
+        if ca is not None:
+            ca.ExportLegacyFormat(ids)
+        out.append(v2n(ids) if ids.GetNumberOfTuples() else np.empty(0))
+    return out
+
+
+def _field_arrays(fd) -> dict[str, np.ndarray]:
+    from vtk.util.numpy_support import vtk_to_numpy as v2n
+
+    out = {}
+    for i in range(fd.GetNumberOfArrays()):
+        a = fd.GetAbstractArray(i)
+        name = a.GetName() or f"__unnamed_{i}"
+        num = fd.GetArray(i)
+        if num is not None:
+            out[name] = v2n(num)
+        else:  # string / variant arrays
+            out[name] = np.array([a.GetVariantValue(j).ToString() for j in range(a.GetNumberOfValues())])
+    return out
+
+
+def same_mesh(a, b, ext: str) -> bool:
+    from vtk.util.numpy_support import vtk_to_numpy as v2n
+
+    if a.GetNumberOfPoints() != b.GetNumberOfPoints() or a.GetNumberOfCells() != b.GetNumberOfCells():
+        return False
+    if a.GetNumberOfPoints() and not np.array_equal(v2n(a.GetPoints().GetData()), v2n(b.GetPoints().GetData())):
+        return False
+    for x, y in zip(_cell_arrays(a, ext), _cell_arrays(b, ext)):
+        if not np.array_equal(x, y):
+            return False
+    for fa, fb in ((a.GetPointData(), b.GetPointData()), (a.GetCellData(), b.GetCellData()), (a.GetFieldData(), b.GetFieldData())):
+        da, db = _field_arrays(fa), _field_arrays(fb)
+        if da.keys() != db.keys():
+            return False
+        for k in da:
+            if not np.array_equal(da[k], db[k], equal_nan=da[k].dtype.kind == "f"):
+                return False
+    return True
+
+
+def compress_mesh(path: Path, ext: str, level: int) -> Path:
+    data = _read_mesh(path, ext)
+    _, writer_cls = _vtk_io(ext)
+    tmp = tmp_path_for(path, ext)
+    w = writer_cls()
+    w.SetFileName(str(tmp))
+    w.SetInputData(data)
+    w.SetDataModeToAppended()
+    w.EncodeAppendedDataOff()
+    w.SetCompressorTypeToZLib()
+    if level >= 0:
+        w.SetCompressionLevel(level)
+    if not w.Write():
+        raise IOError("VTK writer failed")
+    if not same_mesh(data, _read_mesh(tmp, ext), ext):
+        raise ValueError("mesh changed on read-back")
+    return tmp
+
+
+# --------------------------------------------------------------------------- driver
+
+
+def process_file(path_str: str, downcast: bool, nii_to_gz: bool, level: int) -> Result:
+    path = Path(path_str)
+    ext = file_ext(path)
+    before = path.stat().st_size
+    tmp = None
+    try:
+        final = path
+        note = ""
+        already = is_compressed(path, ext)
+        if ext == ".nii" and not nii_to_gz:
+            return Result(path_str, "skipped", before, before, "uncompressed .nii (use --nii-to-gz)")
+        if already and not (downcast and ext in IMAGE_EXTS):
+            return Result(path_str, "skipped", before, before, "already compressed")
+
+        if ext == ".nii" and not downcast:
+            tmp, final = gzip_nii(path, level)  # byte-exact, keeps the NIfTI header as is
+        elif ext in IMAGE_EXTS:
+            if ext == ".nii":
+                final = path.with_name(path.name + ".gz")
+                if final.exists():
+                    raise FileExistsError(f"{final.name} already exists")
+            tmp = tmp_path_for(final, ".nii.gz" if ext == ".nii" else ext)
+            note = compress_image(path, tmp, downcast, level, already)
+            if note is None:
+                tmp = None
+                return Result(path_str, "skipped", before, before, "already compressed, no smaller type")
+        else:
+            tmp = compress_mesh(path, ext, level)
+
+        after = tmp.stat().st_size
+        if after >= before:
+            tmp.unlink()
+            return Result(path_str, "skipped", before, before, "not smaller")
+        shutil.copystat(path, tmp)
+        os.replace(tmp, final)
+        tmp = None
+        if final != path:
+            path.unlink()
+        return Result(path_str, "compressed", before, after, note, str(final) if final != path else None)
+    except Exception as e:  # keep going; the original is untouched
+        return Result(path_str, "failed", before, before, f"{type(e).__name__}: {e}")
+    finally:
+        if tmp is not None and Path(tmp).exists():
+            Path(tmp).unlink()
+
+
+def find_files(root: Path) -> tuple[list[Path], list[Path]]:
+    files, stale = [], []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for name in sorted(filenames):
+            p = Path(dirpath) / name
+            if TMP_TAG in name:
+                stale.append(p)
+            elif not name.startswith(".") and file_ext(p):
+                files.append(p)
+    return files, stale
+
+
+def human(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if abs(n) < 1024:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--path", required=True, type=Path, help="Dataset folder (searched recursively)")
+    parser.add_argument("--dry-run", action="store_true", help="List what would be compressed; change nothing")
+    parser.add_argument("--downcast", action="store_true",
+                        help="Store image voxels in the smallest integer type that holds them exactly")
+    parser.add_argument("--nii-to-gz", action="store_true",
+                        help="Gzip .nii files to .nii.gz (changes the extension; update -img_ext)")
+    parser.add_argument("--level", type=int, default=-1, help="Compression level 1-9 (default: library default)")
+    parser.add_argument("--num-cores", type=int, default=max(1, min(4, (os.cpu_count() or 2) // 2)),
+                        help="Worker processes (each holds one image in memory)")
+    args = parser.parse_args(argv)
+
+    root = args.path.expanduser().resolve()
+    if not root.is_dir():
+        parser.error(f"{root} is not a directory")
+
+    files, stale = find_files(root)
+    for p in stale:
+        if args.dry_run:
+            print(f"stale temp file (would remove): {p}")
+        else:
+            p.unlink()
+            print(f"removed stale temp file: {p}")
+
+    if args.dry_run:
+        total, todo = 0, 0
+        for p in files:
+            ext = file_ext(p)
+            size = p.stat().st_size
+            total += size
+            if ext == ".nii" and not args.nii_to_gz:
+                state = "uncompressed .nii (needs --nii-to-gz)"
+            elif is_compressed(p, ext) and not (args.downcast and ext in IMAGE_EXTS):
+                state = "already compressed"
+            else:
+                state = "would compress"
+                todo += size
+            print(f"{human(size):>10}  {state:<38} {p.relative_to(root)}")
+        print(f"\n{len(files)} files, {human(total)}; {human(todo)} would be rewritten")
+        return 0
+
+    saved = 0
+    counts = {"compressed": 0, "skipped": 0, "failed": 0}
+    failures = []
+    job = (args.downcast, args.nii_to_gz, args.level)
+    pool = ProcessPoolExecutor(max_workers=args.num_cores) if args.num_cores > 1 else None
+    if pool is None:
+        results = (process_file(str(p), *job) for p in files)
+    else:
+        results = (f.result() for f in as_completed([pool.submit(process_file, str(p), *job) for p in files]))
+
+    for r in results:
+        counts[r.status] += 1
+        rel = Path(r.path).relative_to(root)
+        if r.status == "compressed":
+            saved += r.before - r.after
+            extra = f" [{r.note}]" if r.note else ""
+            moved = f" -> {Path(r.new_path).name}" if r.new_path else ""
+            print(f"{human(r.before):>10} -> {human(r.after):>10}  {rel}{moved}{extra}", flush=True)
+        elif r.status == "failed":
+            failures.append(r)
+            print(f"FAILED  {rel}: {r.note}", flush=True)
+    if pool is not None:
+        pool.shutdown()
+
+    print(f"\n{counts['compressed']} compressed, {counts['skipped']} skipped, {counts['failed']} failed; "
+          f"saved {human(saved)}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

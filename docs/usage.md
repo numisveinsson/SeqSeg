@@ -45,6 +45,15 @@ You can scaffold this layout with:
 seqseg init dataset --path your_project/
 ```
 
+To save disk space, compress a dataset in place without changing any values or file names:
+
+```bash
+python -m seqseg.scripts.compress_dataset --path your_project/ --dry-run
+python -m seqseg.scripts.compress_dataset --path your_project/
+```
+
+It rewrites `.mha` / `.nrrd` with compression and `.vtp` / `.vtu` as zlib binary, checks each file reads back identical, and only then replaces it. `--downcast` also stores voxels in the smallest exact integer type (float labels become `uint8`), and `--nii-to-gz` gzips `.nii` files to `.nii.gz` (update `-img_ext`).
+
 ### Supported Image Formats
 - **NIfTI**: `.nii`, `.nii.gz`
 - **MetaImage**: `.mha`, `.mhd`

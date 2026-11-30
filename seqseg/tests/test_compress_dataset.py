@@ -1,0 +1,194 @@
+"""Tests for the lossless dataset compression script."""
+
+import numpy as np
+import pytest
+import SimpleITK as sitk
+import vtk
+from vtk.util.numpy_support import numpy_to_vtk as n2v
+from vtk.util.numpy_support import vtk_to_numpy as v2n
+
+from seqseg.scripts.compress_dataset import (
+    is_compressed,
+    main,
+    process_file,
+    smallest_int_dtype,
+)
+
+
+def make_image(dtype=np.float32, seed=0):
+    rng = np.random.default_rng(seed)
+    arr = np.zeros((20, 24, 28), dtype=dtype)
+    arr[5:15, 6:18, 7:21] = rng.integers(-1000, 1500, size=(10, 12, 14)).astype(dtype)
+    img = sitk.GetImageFromArray(arr)
+    img.SetSpacing((0.7, 0.8, 1.25))
+    img.SetOrigin((-12.5, 3.0, 40.0))
+    img.SetDirection((1, 0, 0, 0, -1, 0, 0, 0, 1))
+    return img
+
+
+def make_label():
+    arr = np.zeros((20, 24, 28), dtype=np.float32)
+    arr[4:16, 4:16, 4:16] = 1
+    img = sitk.GetImageFromArray(arr)
+    img.SetSpacing((0.5, 0.5, 0.5))
+    return img
+
+
+def make_centerline():
+    n = 200
+    t = np.linspace(0, 4 * np.pi, n)
+    pts = np.stack([np.cos(t), np.sin(t), t], axis=1)
+    poly = vtk.vtkPolyData()
+    p = vtk.vtkPoints()
+    p.SetData(n2v(pts.astype(np.float64), deep=True))
+    poly.SetPoints(p)
+    line = vtk.vtkPolyLine()
+    line.GetPointIds().SetNumberOfIds(n)
+    for i in range(n):
+        line.GetPointIds().SetId(i, i)
+    cells = vtk.vtkCellArray()
+    cells.InsertNextCell(line)
+    poly.SetLines(cells)
+    r = n2v(np.linspace(0.5, 2.0, n), deep=True)
+    r.SetName("MaximumInscribedSphereRadius")
+    poly.GetPointData().AddArray(r)
+    return poly
+
+
+def write_vtp(poly, path, compressed=False):
+    w = vtk.vtkXMLPolyDataWriter()
+    w.SetFileName(str(path))
+    w.SetInputData(poly)
+    if compressed:
+        w.SetDataModeToAppended()
+        w.EncodeAppendedDataOff()
+    else:
+        w.SetDataModeToAscii()
+        w.SetCompressorTypeToNone()
+    w.Write()
+
+
+def read_vtp(path):
+    r = vtk.vtkXMLPolyDataReader()
+    r.SetFileName(str(path))
+    r.Update()
+    return r.GetOutput()
+
+
+def assert_same_image(a, b):
+    np.testing.assert_array_equal(sitk.GetArrayFromImage(a), sitk.GetArrayFromImage(b))
+    np.testing.assert_allclose(a.GetSpacing(), b.GetSpacing())
+    np.testing.assert_allclose(a.GetOrigin(), b.GetOrigin())
+    np.testing.assert_allclose(a.GetDirection(), b.GetDirection())
+
+
+def test_smallest_int_dtype():
+    assert smallest_int_dtype(np.array([0.0, 1.0, 2.0], np.float32)) == np.uint8
+    assert smallest_int_dtype(np.array([-1000.0, 3000.0], np.float32)) == np.int16
+    assert smallest_int_dtype(np.array([0.5, 1.0], np.float32)) is None
+    assert smallest_int_dtype(np.array([np.nan, 1.0])) is None
+    assert smallest_int_dtype(np.array([0, 7], np.int32)) == np.uint8
+    assert smallest_int_dtype(np.array([0, 7], np.uint8)) is None
+
+
+@pytest.mark.parametrize("ext", [".mha", ".nrrd"])
+def test_image_compressed_in_place(tmp_path, ext):
+    img = make_image()
+    path = tmp_path / f"case{ext}"
+    sitk.WriteImage(img, str(path), useCompression=False)
+    assert not is_compressed(path, ext)
+
+    r = process_file(str(path), downcast=False, nii_to_gz=False, level=-1)
+    assert r.status == "compressed", r.note
+    assert r.after < r.before
+    assert is_compressed(path, ext)
+    back = sitk.ReadImage(str(path))
+    assert back.GetPixelID() == img.GetPixelID()
+    assert_same_image(img, back)
+    assert list(tmp_path.iterdir()) == [path]
+
+    # Second pass leaves it alone.
+    assert process_file(str(path), False, False, -1).status == "skipped"
+
+
+def test_downcast_label_mha(tmp_path):
+    img = make_label()
+    path = tmp_path / "label.mha"
+    sitk.WriteImage(img, str(path), useCompression=True)
+    assert process_file(str(path), False, False, -1).status == "skipped"
+
+    r = process_file(str(path), downcast=True, nii_to_gz=False, level=-1)
+    assert r.status == "compressed", r.note
+    assert r.note == "float32->uint8"
+    back = sitk.ReadImage(str(path))
+    assert back.GetPixelID() == sitk.sitkUInt8
+    assert_same_image(img, back)
+
+    # Already uint8 and compressed: nothing to do.
+    assert process_file(str(path), True, False, -1).status == "skipped"
+
+
+def test_nii_needs_flag_and_gzips_byte_exact(tmp_path):
+    img = make_image(np.int16)
+    path = tmp_path / "case.nii"
+    sitk.WriteImage(img, str(path))
+    raw = path.read_bytes()
+
+    assert process_file(str(path), False, False, -1).status == "skipped"
+    assert path.exists()
+
+    r = process_file(str(path), downcast=False, nii_to_gz=True, level=-1)
+    assert r.status == "compressed", r.note
+    gz = tmp_path / "case.nii.gz"
+    assert not path.exists() and gz.exists()
+    import gzip
+
+    assert gzip.decompress(gz.read_bytes()) == raw
+
+
+def test_vtp_compressed_and_identical(tmp_path):
+    poly = make_centerline()
+    path = tmp_path / "case.vtp"
+    write_vtp(poly, path, compressed=False)
+    assert not is_compressed(path, ".vtp")
+
+    r = process_file(str(path), False, False, -1)
+    assert r.status == "compressed", r.note
+    assert is_compressed(path, ".vtp")
+    back = read_vtp(path)
+    np.testing.assert_array_equal(v2n(poly.GetPoints().GetData()), v2n(back.GetPoints().GetData()))
+    np.testing.assert_array_equal(
+        v2n(poly.GetPointData().GetArray("MaximumInscribedSphereRadius")),
+        v2n(back.GetPointData().GetArray("MaximumInscribedSphereRadius")),
+    )
+    assert back.GetNumberOfLines() == 1
+    assert process_file(str(path), False, False, -1).status == "skipped"
+
+
+def test_cli_dataset(tmp_path, capsys):
+    (tmp_path / "images").mkdir()
+    (tmp_path / "truths").mkdir()
+    (tmp_path / "centerlines").mkdir()
+    (tmp_path / "seeds.json").write_text("[]")
+    img, lab = make_image(), make_label()
+    sitk.WriteImage(img, str(tmp_path / "images" / "c1.mha"))
+    sitk.WriteImage(lab, str(tmp_path / "truths" / "c1.mha"))
+    write_vtp(make_centerline(), tmp_path / "centerlines" / "c1.vtp")
+    stale = tmp_path / "images" / ".c0.compress-tmp.mha"
+    stale.write_bytes(b"junk")
+
+    before = {p: p.stat().st_size for p in tmp_path.rglob("*") if p.is_file() and p != stale}
+    assert main(["--path", str(tmp_path), "--dry-run"]) == 0
+    assert {p: p.stat().st_size for p in tmp_path.rglob("*") if p.is_file() and p != stale} == before
+    assert stale.exists()
+
+    assert main(["--path", str(tmp_path), "--num-cores", "2", "--downcast"]) == 0
+    out = capsys.readouterr().out
+    assert "3 compressed" in out
+    assert not stale.exists()
+    assert (tmp_path / "seeds.json").read_text() == "[]"
+    assert_same_image(img, sitk.ReadImage(str(tmp_path / "images" / "c1.mha")))
+    assert_same_image(lab, sitk.ReadImage(str(tmp_path / "truths" / "c1.mha")))
+    for p, size in before.items():
+        if p.suffix != ".json":
+            assert p.stat().st_size < size
