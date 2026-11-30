@@ -783,13 +783,61 @@ def write_image(image, outputImageFileName):
     writer.Execute(image)
 
 
+def clamp_point_to_grid(image, phys, tol_voxels=1.0):
+    """Move a point that lies just off the image grid onto it.
+
+    A seed taken from the centerline of a segmentation component that touches
+    a face of the grid can sit a fraction of a voxel outside the voxel
+    centers, e.g. at continuous index -0.03. Each axis is clamped to the
+    voxel-center range [0, size - 1], so rounding the result to an index
+    (TransformPhysicalPointToIndex) always gives a valid voxel.
+
+    Parameters
+    ----------
+    image : sitk.Image
+        Grid to clamp onto.
+    phys : sequence of float
+        Physical point.
+    tol_voxels : float
+        How far outside [0, size - 1], in voxels along each axis, a point may
+        be and still be clamped.
+
+    Returns
+    -------
+    tuple or None
+        The physical point to use (``tuple(phys)`` if it needs no change),
+        or None if the point is farther than ``tol_voxels`` outside the grid.
+    """
+    phys = tuple(float(v) for v in phys)
+    size = image.GetSize()
+    cix = [float(v) for v in image.TransformPhysicalPointToContinuousIndex(phys)]
+    clamped = False
+    for d in range(image.GetDimension()):
+        hi = float(size[d] - 1)
+        if cix[d] < 0.0:
+            if cix[d] < -tol_voxels:
+                return None
+            cix[d] = 0.0
+            clamped = True
+        elif cix[d] > hi:
+            if cix[d] > hi + tol_voxels:
+                return None
+            cix[d] = hi
+            clamped = True
+    if not clamped:
+        return phys
+    return tuple(image.TransformContinuousIndexToPhysicalPoint(cix))
+
+
 def validate_potential_branches_image_bounds(image, potential_branches,
                                              case=None, image_path=None):
     """
     Ensure all tracing seed points (old and initial) lie inside the image grid.
 
     Uses continuous index vs image size so physical points are rejected when
-    they map outside [0, size[d]) in any dimension.
+    they map outside [0, size[d]) in any dimension. A point within one voxel
+    of the voxel-center range [0, size[d] - 1] is moved onto it
+    (see clamp_point_to_grid); the step dict is updated in place.
 
     Parameters
     ----------
@@ -826,11 +874,19 @@ def validate_potential_branches_image_bounds(image, potential_branches,
                 )
                 continue
             phys = tuple(arr.tolist())
-            cix = image.TransformPhysicalPointToContinuousIndex(phys)
-            if any(cix[d] < 0 or cix[d] >= size[d] for d in range(dim)):
+            clamped = clamp_point_to_grid(image, phys)
+            if clamped is None:
+                cix = image.TransformPhysicalPointToContinuousIndex(phys)
                 failures.append(
                     (bi, role, phys,
                      tuple(round(float(cix[i]), 4) for i in range(dim)))
+                )
+                continue
+            if clamped != phys:
+                step[key] = np.asarray(clamped, dtype=float)
+                print(
+                    f"Moved {role} on branch {bi} onto the image border "
+                    f"({phys} -> {tuple(round(float(v), 4) for v in clamped)})"
                 )
 
     if not failures:

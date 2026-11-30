@@ -11,6 +11,7 @@ from seqseg.modules.tracing_functions import (get_seed,
 from seqseg.modules.assembly import create_step_dict
 from seqseg.modules.datasets import get_directories, normalize_dataset_root
 from seqseg.modules.centerline import calc_multi_component_centerlines
+from seqseg.modules.sitk_functions import clamp_point_to_grid
 
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -235,6 +236,86 @@ def get_seeds_cardiac_mesh(mesh_dir, name, unit):
             radius_est)
 
 
+def clamp_seed_pairs_to_grid(image, old_seeds, old_radiuss,
+                             initial_seeds, initial_radiuss):
+    """Put centerline seed pairs on the image grid, dropping any that are far off.
+
+    A component touching a face of the grid gives centerline points up to
+    half a voxel outside the voxel centers. Those are clamped onto the grid
+    (clamp_point_to_grid). A pair with either point more than one voxel off
+    is dropped with a warning. Returns the four lists, filtered.
+    """
+    out = ([], [], [], [])
+    for old, old_r, ini, ini_r in zip(old_seeds, old_radiuss,
+                                      initial_seeds, initial_radiuss):
+        old_c = clamp_point_to_grid(image, old)
+        ini_c = clamp_point_to_grid(image, ini)
+        if old_c is None or ini_c is None:
+            print(f"Warning: dropping seed pair outside the image grid "
+                  f"(old point {tuple(np.round(old, 4))}, "
+                  f"initial point {tuple(np.round(ini, 4))})")
+            continue
+        out[0].append(np.asarray(old_c, dtype=float))
+        out[1].append(old_r)
+        out[2].append(np.asarray(ini_c, dtype=float))
+        out[3].append(ini_r)
+    return out
+
+
+def _component_label_at(labels_np, image, point):
+    """Component label at a physical point, or 0 if off the mask or grid.
+
+    A centerline point on the lumen edge can round onto a background voxel,
+    so the 3x3x3 neighbourhood is searched when the voxel itself is 0.
+    """
+    idx = image.TransformPhysicalPointToIndex([float(v) for v in point])
+    size = labels_np.shape  # (x, y, z)
+    if not all(0 <= idx[d] < size[d] for d in range(3)):
+        return 0
+    label = int(labels_np[idx[0], idx[1], idx[2]])
+    if label:
+        return label
+    window = labels_np[max(0, idx[0] - 1):idx[0] + 2,
+                       max(0, idx[1] - 1):idx[1] + 2,
+                       max(0, idx[2] - 1):idx[2] + 2]
+    nonzero = window[window > 0]
+    return int(np.bincount(nonzero).argmax()) if nonzero.size else 0
+
+
+def find_unseeded_components(segmentation, component_starts, seed_points):
+    """Components that were traced but got no tracing seed.
+
+    Parameters
+    ----------
+    segmentation : sitk.Image
+        Mask the centerlines were extracted from.
+    component_starts : list of np.ndarray
+        One physical start point per traced component, in tracing order.
+    seed_points : list of np.ndarray
+        Physical seed points (old and initial) placed on the centerline.
+
+    Returns
+    -------
+    list of (int, int)
+        ``(component number, voxel count)`` for each traced component with
+        no seed in it. Component numbers start at 1, in tracing order.
+    """
+    if not component_starts:
+        return []
+    mask = sitk.Cast(sitk.NotEqual(segmentation, 0), sitk.sitkUInt8)
+    labels = sitk.ConnectedComponent(mask, True)
+    labels_np = sitk.GetArrayViewFromImage(labels).transpose(2, 1, 0)
+    seeded = {_component_label_at(labels_np, labels, p) for p in seed_points}
+    stats = sitk.LabelShapeStatisticsImageFilter()
+    stats.Execute(labels)
+    missing = []
+    for k, start in enumerate(component_starts, start=1):
+        label = _component_label_at(labels_np, labels, start)
+        if label and label not in seeded:
+            missing.append((k, int(stats.GetNumberOfPixels(label))))
+    return missing
+
+
 def initialize_from_seg(segmentation,
                         dir_output,
                         num_seeds=3,
@@ -306,6 +387,10 @@ def initialize_from_seg(segmentation,
                 )
             if position_idx == 0:
                 n_branches = len(component_initial_seeds)
+            (old_seeds, old_radiuss,
+             component_initial_seeds, initial_radiuss) = clamp_seed_pairs_to_grid(
+                segmentation, old_seeds, old_radiuss,
+                component_initial_seeds, initial_radiuss)
             if len(component_initial_seeds) == 0:
                 continue
             potential_branches += create_pots(
@@ -325,6 +410,15 @@ def initialize_from_seg(segmentation,
         failed_word = "branch" if n_failed == 1 else "branches"
         branch_line += f", {n_failed} {failed_word} failed"
     print(branch_line)
+    unseeded = []
+    if success and centerline.GetNumberOfPoints() > 0:
+        seed_points = ([b['old point'] for b in potential_branches]
+                       + [b['point'] for b in potential_branches])
+        unseeded = find_unseeded_components(
+            segmentation, success_info.get('seeds_used', []), seed_points)
+    for k, n_vox in unseeded:
+        print(f"Warning: component {k} ({n_vox} voxels) got no tracing seed; "
+              f"its centerline failed or is too short to place one")
     if not (success and centerline.GetNumberOfPoints() > 0):
         print("Centerline calculation failed! - No seeds found!")
 

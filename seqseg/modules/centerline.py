@@ -3162,12 +3162,20 @@ def cluster_map(segmentation, return_wave_distance_map=False,
 
     # distance_map_masked is the inscribed radius shifted by +1 mm.
     radius_np = np.maximum(distance_map_np - 1.0, 0.0)
-    n_raw = sum(point is not None for point in end_points)
+    raw_end_points = [point for point in end_points if point is not None]
+    n_raw = len(raw_end_points)
     end_points = snap_end_points_to_lumen(
         end_points, radius_np, segmentation.GetSpacing(),
         segmentation.GetDirection())
     if len(end_points) != n_raw and verbose:
         print(f"Dropped {n_raw - len(end_points)} wall targets below one voxel")
+    # A target inside the widest inscribed sphere of the start gives no
+    # usable centerline, whatever the grid spacing.
+    min_target_dist = max(3.0 * float(max(segmentation.GetSpacing())),
+                          float(np.max(radius_np)) if radius_np.size else 0.0)
+    end_points = targets_away_from_seed(
+        segmentation, (int(z0), int(y0), int(x0)), end_points,
+        raw_end_points, min_target_dist)
 
     # Convert end points to physical points
     end_points_phys = [segmentation.TransformIndexToPhysicalPoint(
@@ -3594,6 +3602,56 @@ def get_end_points(cluster_map_img, end_clusters, distance_map_masked,
     }
 
     return [label_to_point.get(int(c), None) for c in end_clusters]
+
+
+def targets_away_from_seed(image, seed_index, snapped, raw, min_dist):
+    """Keep targets that give the centerline some length.
+
+    The lumen snap can drop every wall target of a thin vessel, or move a
+    target onto the widest voxel next to the start. A centerline to such a
+    target has two points and gives the component no tracing seed. Targets
+    within ``min_dist`` of the start are dropped. If none is left, the
+    unsnapped end point farthest from the start is used instead, when it is
+    farther than ``min_dist``.
+
+    Parameters
+    ----------
+    image : sitk.Image
+        Grid of the indices.
+    seed_index : sequence of int
+        Index the fast march started from.
+    snapped : list of np.ndarray
+        Targets after snap_end_points_to_lumen.
+    raw : list of np.ndarray
+        End points before the snap.
+    min_dist : float
+        Minimum physical distance from the start.
+
+    Returns
+    -------
+    list of np.ndarray
+        Target indices to trace to.
+    """
+    min_dist = float(min_dist)
+    seed_phys = np.asarray(image.TransformIndexToPhysicalPoint(
+        [int(v) for v in seed_index]))
+
+    def dist(point):
+        phys = image.TransformIndexToPhysicalPoint([int(v) for v in point])
+        return float(np.linalg.norm(np.asarray(phys) - seed_phys))
+
+    kept = [p for p in snapped if dist(p) > min_dist]
+    if kept:
+        return kept
+    if raw:
+        far = max(raw, key=dist)
+        if dist(far) > min_dist:
+            print(f"All {len(snapped)} snapped targets were within "
+                  f"{min_dist:.2f} mm of the start or dropped; using the "
+                  f"farthest end point ({dist(far):.2f} mm away)")
+            return [np.asarray(far, dtype=np.int64)]
+    print(f"No end target farther than {min_dist:.2f} mm from the start")
+    return []
 
 
 def snap_end_points_to_lumen(end_points, radius_np, spacing, direction=None):
