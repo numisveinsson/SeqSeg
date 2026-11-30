@@ -1,5 +1,7 @@
 """Tests for the lossless dataset compression script."""
 
+import os
+
 import numpy as np
 import pytest
 import SimpleITK as sitk
@@ -192,3 +194,55 @@ def test_cli_dataset(tmp_path, capsys):
     for p, size in before.items():
         if p.suffix != ".json":
             assert p.stat().st_size < size
+
+
+def test_hard_links_inside_path_stay_linked(tmp_path, capsys):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    lab = make_label()
+    first = tmp_path / "a" / "c1.mha"
+    second = tmp_path / "b" / "c1.mha"
+    sitk.WriteImage(lab, str(first))
+    os.link(first, second)
+
+    assert main(["--path", str(tmp_path), "--num-cores", "1"]) == 0
+    assert "1 compressed" in capsys.readouterr().out
+    assert first.stat().st_ino == second.stat().st_ino
+    assert first.stat().st_nlink == 2
+    assert is_compressed(second, ".mha")
+    assert_same_image(lab, sitk.ReadImage(str(second)))
+    assert sorted(p.name for p in tmp_path.rglob("*")) == ["a", "b", "c1.mha", "c1.mha"]
+
+
+def test_hard_link_outside_path_is_skipped(tmp_path, capsys):
+    data = tmp_path / "data"
+    data.mkdir()
+    lab = make_label()
+    inside = data / "c1.mha"
+    outside = tmp_path / "copy_c1.mha"
+    sitk.WriteImage(lab, str(inside))
+    os.link(inside, outside)
+    size = inside.stat().st_size
+
+    assert main(["--path", str(data), "--num-cores", "1"]) == 0
+    assert "outside --path" in capsys.readouterr().out
+    assert inside.stat().st_size == size
+    assert inside.stat().st_ino == outside.stat().st_ino
+
+    # From the common parent, both names are compressed together.
+    assert main(["--path", str(tmp_path), "--num-cores", "1"]) == 0
+    assert inside.stat().st_ino == outside.stat().st_ino
+    assert inside.stat().st_size < size
+
+
+def test_symlinks_are_not_replaced(tmp_path):
+    lab = make_label()
+    real = tmp_path / "real.mha"
+    sitk.WriteImage(lab, str(real))
+    (tmp_path / "data").mkdir()
+    link = tmp_path / "data" / "c1.mha"
+    link.symlink_to(real)
+
+    assert main(["--path", str(tmp_path / "data"), "--num-cores", "1"]) == 0
+    assert link.is_symlink()
+    assert not is_compressed(real, ".mha")

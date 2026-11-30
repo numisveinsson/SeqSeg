@@ -52,7 +52,7 @@ python -m seqseg.scripts.compress_dataset --path your_project/ --dry-run
 python -m seqseg.scripts.compress_dataset --path your_project/
 ```
 
-It rewrites `.mha` / `.nrrd` with compression and `.vtp` / `.vtu` as zlib binary, checks each file reads back identical, and only then replaces it. `--downcast` also stores voxels in the smallest exact integer type (float labels become `uint8`), and `--nii-to-gz` gzips `.nii` files to `.nii.gz` (update `-img_ext`).
+It rewrites `.mha` / `.nrrd` with compression and `.vtp` / `.vtu` as zlib binary, checks each file reads back identical, and only then replaces it. `--downcast` also stores voxels in the smallest exact integer type (float labels become `uint8`), and `--nii-to-gz` gzips `.nii` files to `.nii.gz` (update `-img_ext`). Hard-linked copies under `--path` stay linked; files that are also hard-linked from outside `--path` are skipped, so run it on a common parent.
 
 ### Supported Image Formats
 - **NIfTI**: `.nii`, `.nii.gz`

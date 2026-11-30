@@ -19,6 +19,12 @@ Every rewrite goes to a hidden temp file next to the original, is read back
 and compared with the original (voxels, spacing, origin, direction, or points,
 cells and arrays), and replaces the original only if it matches and is smaller.
 
+Hard links are kept: a file with several names under ``--path`` is compressed
+once and every name is pointed at the new file. A file that also has names
+outside ``--path`` is skipped (compressing one name would add space, not free
+it); run the script on a common parent folder instead. Symlinks are skipped;
+their targets are compressed if they are under ``--path``.
+
 Examples::
 
     python -m seqseg.scripts.compress_dataset --path /data/aorta_ct --dry-run
@@ -326,17 +332,37 @@ def process_file(path_str: str, downcast: bool, nii_to_gz: bool, level: int) -> 
             Path(tmp).unlink()
 
 
-def find_files(root: Path) -> tuple[list[Path], list[Path]]:
-    files, stale = [], []
+def find_files(root: Path) -> tuple[list[list[Path]], list[Path]]:
+    """Files to compress, grouped by inode (hard links), and stale temp files."""
+    groups: dict[tuple[int, int], list[Path]] = {}
+    stale = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
         for name in sorted(filenames):
             p = Path(dirpath) / name
+            if p.is_symlink():
+                continue
             if TMP_TAG in name:
                 stale.append(p)
             elif not name.startswith(".") and file_ext(p):
-                files.append(p)
-    return files, stale
+                st = p.stat()
+                groups.setdefault((st.st_dev, st.st_ino), []).append(p)
+    return list(groups.values()), stale
+
+
+def outside_links(group: list[Path]) -> int:
+    """Number of hard links to this file that are not under the search root."""
+    return group[0].stat().st_nlink - len(group)
+
+
+def relink(new_file: Path, others: list[Path]) -> None:
+    """Point each of ``others`` at ``new_file`` (atomic per name)."""
+    for other in others:
+        tmp = tmp_path_for(other, file_ext(other))
+        if tmp.exists():
+            tmp.unlink()
+        os.link(new_file, tmp)
+        os.replace(tmp, other)
 
 
 def human(n: float) -> str:
@@ -374,18 +400,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.dry_run:
         total, todo = 0, 0
-        for p in files:
+        for group in files:
+            p = group[0]
             ext = file_ext(p)
             size = p.stat().st_size
             total += size
-            if ext == ".nii" and not args.nii_to_gz:
+            if outside_links(group) > 0:
+                state = "hard-linked outside --path, skip"
+            elif ext == ".nii" and not args.nii_to_gz:
                 state = "uncompressed .nii (needs --nii-to-gz)"
             elif is_compressed(p, ext) and not (args.downcast and ext in IMAGE_EXTS):
                 state = "already compressed"
             else:
                 state = "would compress"
                 todo += size
-            print(f"{human(size):>10}  {state:<38} {p.relative_to(root)}")
+            links = f"  (+{len(group) - 1} hard link(s))" if len(group) > 1 else ""
+            print(f"{human(size):>10}  {state:<38} {p.relative_to(root)}{links}")
         print(f"\n{len(files)} files, {human(total)}; {human(todo)} would be rewritten")
         return 0
 
@@ -393,20 +423,41 @@ def main(argv: list[str] | None = None) -> int:
     counts = {"compressed": 0, "skipped": 0, "failed": 0}
     failures = []
     job = (args.downcast, args.nii_to_gz, args.level)
+    todo: dict[str, list[Path]] = {}
+    for group in files:
+        rel = group[0].relative_to(root)
+        n_out = outside_links(group)
+        if n_out > 0:
+            counts["skipped"] += 1
+            print(f"SKIP    {rel}: {n_out} hard link(s) outside --path; run on a parent folder", flush=True)
+        elif len(group) > 1 and file_ext(group[0]) == ".nii" and args.nii_to_gz:
+            counts["skipped"] += 1
+            print(f"SKIP    {rel}: hard-linked .nii, not renamed", flush=True)
+        else:
+            todo[str(group[0])] = group[1:]
+
     pool = ProcessPoolExecutor(max_workers=args.num_cores) if args.num_cores > 1 else None
     if pool is None:
-        results = (process_file(str(p), *job) for p in files)
+        results = (process_file(p, *job) for p in todo)
     else:
-        results = (f.result() for f in as_completed([pool.submit(process_file, str(p), *job) for p in files]))
+        results = (f.result() for f in as_completed([pool.submit(process_file, p, *job) for p in todo]))
 
     for r in results:
         counts[r.status] += 1
         rel = Path(r.path).relative_to(root)
+        others = todo[r.path]
         if r.status == "compressed":
+            if others:
+                try:
+                    relink(Path(r.new_path or r.path), others)
+                except OSError as e:
+                    failures.append(r)
+                    print(f"FAILED  relinking {rel}: {e}; other names still hold the old copy", flush=True)
             saved += r.before - r.after
             extra = f" [{r.note}]" if r.note else ""
             moved = f" -> {Path(r.new_path).name}" if r.new_path else ""
-            print(f"{human(r.before):>10} -> {human(r.after):>10}  {rel}{moved}{extra}", flush=True)
+            links = f" (+{len(others)} hard link(s))" if others else ""
+            print(f"{human(r.before):>10} -> {human(r.after):>10}  {rel}{moved}{links}{extra}", flush=True)
         elif r.status == "failed":
             failures.append(r)
             print(f"FAILED  {rel}: {r.note}", flush=True)
