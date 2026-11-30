@@ -246,3 +246,70 @@ def test_symlinks_are_not_replaced(tmp_path):
     assert main(["--path", str(tmp_path / "data"), "--num-cores", "1"]) == 0
     assert link.is_symlink()
     assert not is_compressed(real, ".mha")
+
+
+def _clones_supported(tmp_path):
+    from seqseg.scripts.compress_dataset import clone_file
+
+    src = tmp_path / ".probe"
+    src.write_bytes(b"x")
+    try:
+        clone_file(src, tmp_path / ".probe2")
+        return True
+    except OSError:
+        return False
+    finally:
+        for p in (src, tmp_path / ".probe2"):
+            if p.exists():
+                p.unlink()
+
+
+def test_dedupe_merges_identical_files(tmp_path, capsys):
+    if not _clones_supported(tmp_path):
+        pytest.skip("filesystem has no copy-on-write clones")
+    data = os.urandom(3 << 20)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    one, two = tmp_path / "a" / "img.mha", tmp_path / "b" / "img.mha"
+    other = tmp_path / "b" / "different.mha"
+    small1, small2 = tmp_path / "a" / "s.bin", tmp_path / "b" / "s.bin"
+    one.write_bytes(data)
+    two.write_bytes(data)
+    other.write_bytes(data[:-1] + b"\0")
+    small1.write_bytes(b"tiny")
+    small2.write_bytes(b"tiny")
+    os.chmod(two, 0o640)
+
+    assert main(["--path", str(tmp_path), "--dedupe-only", "--dry-run"]) == 0
+    assert "could free up to 3.0 MB" in capsys.readouterr().out
+
+    assert main(["--path", str(tmp_path), "--dedupe-only"]) == 0
+    out = capsys.readouterr().out
+    assert "1 sets of identical files, 1 extra copies; freed up to 3.0 MB" in out
+    assert one.read_bytes() == data and two.read_bytes() == data
+    assert one.stat().st_ino != two.stat().st_ino  # separate files, shared blocks
+    assert oct(two.stat().st_mode & 0o777) == oct(0o640)
+    assert not list(tmp_path.rglob(".*compress-tmp*"))
+
+    # Editing one copy leaves the other alone.
+    with open(two, "r+b") as f:
+        f.write(b"changed")
+    assert one.read_bytes() == data
+
+
+def test_dedupe_keeps_outside_links(tmp_path, capsys):
+    if not _clones_supported(tmp_path):
+        pytest.skip("filesystem has no copy-on-write clones")
+    data = os.urandom(2 << 20)
+    root = tmp_path / "root"
+    root.mkdir()
+    a, b = root / "a.bin", root / "b.bin"
+    a.write_bytes(data)
+    b.write_bytes(data)
+    os.link(a, tmp_path / "outside_a.bin")
+    os.link(b, tmp_path / "outside_b.bin")
+
+    assert main(["--path", str(root), "--dedupe-only"]) == 0
+    assert "hard-linked outside --path" in capsys.readouterr().out
+    assert a.stat().st_ino == (tmp_path / "outside_a.bin").stat().st_ino
+    assert b.stat().st_ino == (tmp_path / "outside_b.bin").stat().st_ino

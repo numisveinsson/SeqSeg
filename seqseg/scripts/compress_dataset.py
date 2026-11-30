@@ -25,22 +25,33 @@ outside ``--path`` is skipped (compressing one name would add space, not free
 it); run the script on a common parent folder instead. Symlinks are skipped;
 their targets are compressed if they are under ``--path``.
 
+``--dedupe`` then merges files with identical bytes (any type, at least
+``--dedupe-min-mb``) into copy-on-write clones (APFS on macOS, reflinks on
+btrfs/XFS). Every name stays a separate, normal file: editing one copy never
+changes the others; only the disk blocks are shared until then. Files are
+matched by size and BLAKE2b hash of their full contents. ``--dedupe-only``
+skips the compression pass.
+
 Examples::
 
     python -m seqseg.scripts.compress_dataset --path /data/aorta_ct --dry-run
     python -m seqseg.scripts.compress_dataset --path /data/aorta_ct
     python -m seqseg.scripts.compress_dataset --path /data --downcast --num-cores 8
+    python -m seqseg.scripts.compress_dataset --path /data --dedupe-only
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import gzip
+import hashlib
 import os
 import re
 import shutil
 import sys
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -365,6 +376,140 @@ def relink(new_file: Path, others: list[Path]) -> None:
         os.replace(tmp, other)
 
 
+# --------------------------------------------------------------------------- dedupe
+
+
+def clone_file(src: Path, dst: Path) -> None:
+    """Copy-on-write clone of ``src`` to new file ``dst``; raises if unsupported."""
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.clonefile(os.fsencode(src), os.fsencode(dst), 0) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"clonefile failed: {os.strerror(err)}")
+        return
+    import fcntl
+
+    FICLONE = 0x40049409
+    with open(src, "rb") as s, open(dst, "wb") as d:
+        try:
+            fcntl.ioctl(d.fileno(), FICLONE, s.fileno())
+        except OSError:
+            d.close()
+            dst.unlink()
+            raise
+
+
+def file_hash(path: Path, limit: int | None = None) -> str:
+    h = hashlib.blake2b(digest_size=32)
+    left = limit
+    with open(path, "rb") as f:
+        while True:
+            n = 1 << 23 if left is None else min(1 << 23, left)
+            if n == 0:
+                break
+            b = f.read(n)
+            if not b:
+                break
+            h.update(b)
+            if left is not None:
+                left -= len(b)
+    return h.hexdigest()
+
+
+def _split_by(keyfn, groups: list[list], workers: int) -> list[list]:
+    """Split each group of inode records by ``keyfn(first path)``; keep groups of 2+."""
+    out = []
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for group in groups:
+            keys = list(ex.map(lambda rec: keyfn(rec["paths"][0]), group))
+            by = defaultdict(list)
+            for k, rec in zip(keys, group):
+                by[k].append(rec)
+            out.extend(g for g in by.values() if len(g) > 1)
+    return out
+
+
+def find_duplicates(root: Path, min_bytes: int, workers: int) -> list[list[dict]]:
+    """Sets of distinct inodes under ``root`` with identical contents.
+
+    Each inode record is ``{"paths": [...], "size", "nlink", "mtime"}``.
+    """
+    inodes: dict[tuple[int, int], dict] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for name in sorted(filenames):
+            p = Path(dirpath) / name
+            if name.startswith(".") or p.is_symlink() or not p.is_file():
+                continue
+            st = p.stat()
+            if st.st_size < min_bytes:
+                continue
+            rec = inodes.setdefault((st.st_dev, st.st_ino), {
+                "paths": [], "size": st.st_size, "nlink": st.st_nlink, "mtime": st.st_mtime_ns,
+                "dev": st.st_dev})
+            rec["paths"].append(p)
+
+    by_size = defaultdict(list)
+    for rec in inodes.values():
+        by_size[(rec["dev"], rec["size"])].append(rec)
+    groups = [g for g in by_size.values() if len(g) > 1]
+    groups = _split_by(lambda p: file_hash(p, 1 << 20), groups, workers)
+    groups = _split_by(file_hash, groups, workers)
+    return groups
+
+
+def merge_duplicates(group: list[dict], dry_run: bool) -> tuple[int, list[str]]:
+    """Clone one copy over the others; return (bytes freed at most, messages)."""
+    # Keep the inode we cannot free (linked from outside) or the one with most names.
+    group = sorted(group, key=lambda r: (r["nlink"] > len(r["paths"]), len(r["paths"])), reverse=True)
+    keep, rest = group[0], group[1:]
+    src = keep["paths"][0]
+    freed, msgs = 0, []
+    for rec in rest:
+        if rec["nlink"] > len(rec["paths"]):
+            msgs.append(f"SKIP    {rec['paths'][0]}: hard-linked outside --path")
+            continue
+        if dry_run:
+            freed += rec["size"]
+            continue
+        try:
+            for p in rec["paths"]:
+                st = p.stat()
+                if st.st_size != rec["size"] or st.st_mtime_ns != rec["mtime"]:
+                    raise RuntimeError(f"{p} changed since it was hashed")
+                ext = file_ext(p)
+                tmp = tmp_path_for(p, ext) if ext else p.with_name(f".{p.name}{TMP_TAG}")
+                if tmp.exists():
+                    tmp.unlink()
+                clone_file(src, tmp)
+                shutil.copystat(p, tmp)
+                os.replace(tmp, p)
+            freed += rec["size"]
+        except Exception as e:
+            msgs.append(f"FAILED  {rec['paths'][0]}: {type(e).__name__}: {e}")
+    return freed, msgs
+
+
+def run_dedupe(root: Path, min_bytes: int, dry_run: bool, workers: int) -> int:
+    groups = find_duplicates(root, min_bytes, workers)
+    total, failed = 0, 0
+    for group in groups:
+        freed, msgs = merge_duplicates(group, dry_run)
+        total += freed
+        failed += sum(m.startswith("FAILED") for m in msgs)
+        names = [str(p.relative_to(root)) for r in group for p in r["paths"]]
+        verb = "would share" if dry_run else "sharing"
+        print(f"{human(group[0]['size']):>10}  {verb} {len(group)} copies: {', '.join(names[:3])}"
+              f"{' ...' if len(names) > 3 else ''}", flush=True)
+        for m in msgs:
+            print(m, flush=True)
+    copies = sum(len(g) - 1 for g in groups)
+    verb = "could free" if dry_run else "freed"
+    print(f"\ndedupe: {len(groups)} sets of identical files, {copies} extra copies; {verb} up to "
+          f"{human(total)} (less if some were already clones)" + (f"; {failed} failed" if failed else ""))
+    return failed
+
+
 def human(n: float) -> str:
     for unit in ("B", "KB", "MB", "GB"):
         if abs(n) < 1024:
@@ -381,6 +526,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="Store image voxels in the smallest integer type that holds them exactly")
     parser.add_argument("--nii-to-gz", action="store_true",
                         help="Gzip .nii files to .nii.gz (changes the extension; update -img_ext)")
+    parser.add_argument("--dedupe", action="store_true",
+                        help="After compressing, merge identical files into copy-on-write clones")
+    parser.add_argument("--dedupe-only", action="store_true", help="Only merge identical files; no compression")
+    parser.add_argument("--dedupe-min-mb", type=float, default=1.0,
+                        help="Ignore files smaller than this for --dedupe (default: 1 MB)")
     parser.add_argument("--level", type=int, default=-1, help="Compression level 1-9 (default: library default)")
     parser.add_argument("--num-cores", type=int, default=max(1, min(4, (os.cpu_count() or 2) // 2)),
                         help="Worker processes (each holds one image in memory)")
@@ -397,6 +547,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             p.unlink()
             print(f"removed stale temp file: {p}")
+
+    dedupe = args.dedupe or args.dedupe_only
+    min_bytes = int(args.dedupe_min_mb * 2**20)
+    if args.dedupe_only:
+        return 1 if run_dedupe(root, min_bytes, args.dry_run, max(args.num_cores, 4)) else 0
 
     if args.dry_run:
         total, todo = 0, 0
@@ -417,6 +572,9 @@ def main(argv: list[str] | None = None) -> int:
             links = f"  (+{len(group) - 1} hard link(s))" if len(group) > 1 else ""
             print(f"{human(size):>10}  {state:<38} {p.relative_to(root)}{links}")
         print(f"\n{len(files)} files, {human(total)}; {human(todo)} would be rewritten")
+        if dedupe:
+            print("(dedupe dry run hashes the current files; run it again after compressing)")
+            run_dedupe(root, min_bytes, True, max(args.num_cores, 4))
         return 0
 
     saved = 0
@@ -466,6 +624,9 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"\n{counts['compressed']} compressed, {counts['skipped']} skipped, {counts['failed']} failed; "
           f"saved {human(saved)}")
+    if dedupe:
+        print()
+        failures += [None] * run_dedupe(root, min_bytes, False, max(args.num_cores, 4))
     return 1 if failures else 0
 
 
