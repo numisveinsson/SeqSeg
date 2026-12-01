@@ -315,16 +315,16 @@ def finish_classic_case(
 
     sitk.WriteImage(
         assembly_binary,
-        dir_output + "/" + case + "_binary_seg_" + test_name + "_" + str(idx) + ".mha",
+        dir_output + "/" + case + "_binary_seg_" + test_name + "_" + str(idx) + ".mha", True,
     )
     if write_samples:
         sitk.WriteImage(
             assembly,
-            dir_output + "/" + case + "_prob_seg_" + test_name + "_" + str(idx) + ".mha",
+            dir_output + "/" + case + "_prob_seg_" + test_name + "_" + str(idx) + ".mha", True,
         )
         sitk.WriteImage(
             n_udpates,
-            dir_output + "/" + case + "_n_updates_" + test_name + "_" + str(idx) + ".mha",
+            dir_output + "/" + case + "_n_updates_" + test_name + "_" + str(idx) + ".mha", True,
         )
 
     assembly_obj.calc_ratio_updates()
@@ -345,7 +345,7 @@ def finish_classic_case(
         + "_"
         + str(n_steps_taken)
         + "_steps"
-        + ".mha",
+        + ".mha", True,
     )
 
     assembly_surface = vf.evaluate_surface(assembly_binary, 1)
@@ -433,7 +433,7 @@ def finish_classic_case(
                 sitk.WriteImage(
                     capped_seg,
                     dir_output + "/" + case + "_" + test_name + "_"
-                    + str(n_steps_taken) + "_capped_seg.mha",
+                    + str(n_steps_taken) + "_capped_seg.mha", True,
                 )
 
     if global_config["PREVENT_RETRACE"]:

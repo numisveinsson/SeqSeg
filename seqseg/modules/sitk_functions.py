@@ -780,6 +780,7 @@ def write_image(image, outputImageFileName):
     """
     writer = sitk.ImageFileWriter()
     writer.SetFileName(outputImageFileName)
+    writer.UseCompressionOn()          # lossless; a resampled scan is 2-3x smaller
     writer.Execute(image)
 
 

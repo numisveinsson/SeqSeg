@@ -363,7 +363,7 @@ def test_plus_reuses_existing_sweep_and_skips_prediction(tmp_path, monkeypatch):
     monkeypatch.setattr("seqseg.pipeline.plus.run_global_segmentation", predict)
     monkeypatch.setattr(
         "seqseg.pipeline.plus.sitk.WriteImage",
-        lambda image, path: written.append(path),
+        lambda image, path, *compress: written.append(path),
     )
 
     _run_plus_predict(outdir, data_dir, samples)
@@ -392,7 +392,7 @@ def test_plus_reuses_legacy_sweep_outside_case_folder(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         "seqseg.pipeline.plus.sitk.WriteImage",
-        lambda image, path: written.append(path),
+        lambda image, path, *compress: written.append(path),
     )
 
     _run_plus_predict(outdir, data_dir, samples)
@@ -420,7 +420,7 @@ def test_plus_predicts_when_sweep_is_missing(tmp_path, monkeypatch):
     monkeypatch.setattr("seqseg.pipeline.plus.run_global_segmentation", predict)
     monkeypatch.setattr(
         "seqseg.pipeline.plus.sitk.WriteImage",
-        lambda image, path: written.append(path),
+        lambda image, path, *compress: written.append(path),
     )
 
     _run_plus_predict(outdir, data_dir, samples)

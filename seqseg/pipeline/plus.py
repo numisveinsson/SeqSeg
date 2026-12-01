@@ -142,11 +142,11 @@ def run_plus_batch(
                 )
                 write_probability = True
         create_case_directories(dir_output, write_samples, simvascular=simvascular)
-        sitk.WriteImage(pred_sweep, dir_output + case + "_sweep_seg.mha")
+        sitk.WriteImage(pred_sweep, dir_output + case + "_sweep_seg.mha", True)
         if write_probability:
             sitk.WriteImage(
                 prob_pred_sweep,
-                dir_output + case + "_sweep_probability.mha",
+                dir_output + case + "_sweep_probability.mha", True,
             )
         sweep_surface = vf.evaluate_surface(pred_sweep, 1)
         vf.write_vtk_polydata(
@@ -380,7 +380,7 @@ def finish_plus_case(
     )
     sitk.WriteImage(
         assembly_binary,
-        dir_output + "/" + case + "_raw_seg_" + seqseg_test_name + "_" + str(idx) + ".mha",
+        dir_output + "/" + case + "_raw_seg_" + seqseg_test_name + "_" + str(idx) + ".mha", True,
     )
 
     assembly_binary = sf.keep_component_seeds(assembly_binary, initial_seeds)
@@ -390,7 +390,7 @@ def finish_plus_case(
         )
     sitk.WriteImage(
         assembly_binary,
-        dir_output0 + "/" + case + "_segmentation_" + str(n_steps_taken) + "_steps.mha",
+        dir_output0 + "/" + case + "_segmentation_" + str(n_steps_taken) + "_steps.mha", True,
     )
 
     assembly_surface = vf.evaluate_surface(assembly_binary, 1)
@@ -467,7 +467,7 @@ def finish_plus_case(
                 )
                 sitk.WriteImage(
                     capped_seg,
-                    dir_output + "/" + case + "_" + str(n_steps_taken) + "_capped_seg.mha",
+                    dir_output + "/" + case + "_" + str(n_steps_taken) + "_capped_seg.mha", True,
                 )
 
     if global_config.get("PREVENT_RETRACE", False):
