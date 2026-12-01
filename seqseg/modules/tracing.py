@@ -394,9 +394,12 @@ def trace_centerline(
         print("No need for prediction.")
         if isinstance(seg_file, sitk.Image):
             print("Using in-memory segmentation volume")
+            reader_seg, origin_im, size_im, spacing_im = import_image(seg_file)
         else:
             print(f"Reading in seg file: {seg_file}")
-        reader_seg, origin_im, size_im, spacing_im = import_image(seg_file)
+            # Held in memory: see the image below
+            reader_seg, origin_im, size_im, spacing_im = import_image(
+                sitk.ReadImage(seg_file))
         print(f"""Seg data.
             size: {size_im},
             spacing: {spacing_im},
@@ -405,9 +408,16 @@ def trace_centerline(
     if not (seg_file is not None and trace_seg):
         if isinstance(image_file, sitk.Image):
             print(f"Using in-memory image volume, scale: {scale}")
+            reader_im, origin_im, size_im, spacing_im = import_image(image_file)
         else:
             print(f"Reading in image file: {image_file}, scale: {scale}")
-        reader_im, origin_im, size_im, spacing_im = import_image(image_file)
+            # The scan is held in memory and every step's crop is cut from it.
+            # Cropping through a file reader decompresses a compressed .mha in
+            # full at every step (about 1 s for a 0.3 mm coronary scan); in
+            # memory a crop takes well under 1 ms and gives the same voxels.
+            # The path is kept for the assembly grid and the vessel tree.
+            reader_im, origin_im, size_im, spacing_im = import_image(
+                sitk.ReadImage(image_file))
         print(f"""Image data. size: {size_im},\n
            spacing: {spacing_im},\n origin: {origin_im}""")
     else:
