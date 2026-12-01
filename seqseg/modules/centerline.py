@@ -1361,6 +1361,7 @@ def backtracking_gradient(gradient, distance_map_surf_np,
     points = [current.copy()]
     tol = max(_inscribed_radius(distance_map_surf_np, current_index), min_tol)
     stall = 0
+    walk_start = time.perf_counter()
 
     while (np.linalg.norm(current - seed) > tol * relax_factor
            and len(points) < max_number_points):
@@ -1409,8 +1410,12 @@ def backtracking_gradient(gradient, distance_map_surf_np,
         points.append(current.copy())
 
     if len(points) == max_number_points:
-        if verbose:
-            print("   Fail: Reached max number of points")
+        # Printed even without verbose: a walk that cycles without
+        # stalling runs to the cap, and this line is how often that
+        # happens in a trace and what it costs. grep "BACKTRACK_CAP".
+        print(f"   BACKTRACK_CAP: walk hit the {max_number_points}-step "
+              f"cap in {time.perf_counter() - walk_start:.2f} s, "
+              f"{float(np.linalg.norm(current - seed)):.2f} from seed")
         success = False
     elif success and verbose:
         print(f"   Success: {len(points)} points")
