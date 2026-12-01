@@ -1,0 +1,44 @@
+# SeqSeg 2024 (aorta): the values of config/global_aorta.yaml at commit bac2a1d (September 2024), for the
+# SeqSeg v1 arm of paper 1. Keys the current code added are set so that they change nothing: ADD_RADIUS 0,
+# no SimVascular contours, no CENT_MAX_SPACING (the assembly stays on the image grid, as in 2024).
+# Keys of 2024 that the current code no longer reads (GLOBAL_CENTERLINE, RETRACE, NR_ALLOW_RETRACE_STEPS,
+# WRITE_STEPS) are left out.
+SEGMENTATION: false
+DEBUG: false
+DEBUG_STEP: 63
+ANIMATION: false
+ANIMATION_STEPS: 3
+TIME_ANALYSIS: false
+TREE_ANALYSIS: false
+VOLUME_SIZE_RATIO: 4.9
+MAGN_RADIUS: 1
+MAX_PERC_ENLARGE: 0.3
+MIN_RADIUS: 0.3
+MIN_RES: 6
+CENTERLINE_EXTRACTION_VMTK: false
+TYPE_CENT: profileidlist
+NR_CHANCES: 3
+PREVENT_RETRACE: true
+SORT_NEXT: true
+MERGE_NEXT: false
+ASSEMBLY_EVERY_N: 20
+USE_BUFFER: true
+BUFFER_N: 20
+WEIGHTED_ASSEMBLY: true
+WEIGHT_TYPE: gaussian
+FORCEFUL_SIDEBRANCH: false
+FORCEFUL_SIDEBRANCH_MAGN_RADIUS: 1
+MEGA_SUBVOLUME: false
+NR_MEGA_SUB: 3
+STOP_PRE: true
+STOP_RADIUS: 0.46
+MAX_STEPS_BRANCH: 1000
+RESTART_BRANCH: true
+ADD_RADIUS: 0.0
+INTENTIONAL_RETRACE: false
+CENTERLINE_MERGE_METHOD: clean
+SIMVASCULAR_CONTOURS: false
+SIMVASCULAR_CONTOUR_ISO: 0.5
+SIMVASCULAR_CONTOUR_STRIDE: 2
+SIMVASCULAR_CONTOUR_HALF_EXTENT_MM: 50.0
+SIMVASCULAR_CONTOUR_COMPONENT: closest_to_path
