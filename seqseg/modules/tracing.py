@@ -1,3 +1,4 @@
+import os
 import time
 import pdb
 import sys
@@ -83,6 +84,20 @@ def _queue_resume_seeds(vessel_tree, resume_mode, i, branch, new_seeds):
     vessel_tree.potential_branches.extend(seeds)
     return branch, True, True
 
+
+
+def _progress(case, msg):
+    """One line on the terminal's stderr, past the out.txt redirect of the pipelines (PROGRESS_EVERY steps)."""
+    print(f"[progress] {time.strftime('%H:%M:%S')} {case}: {msg}", file=sys.__stderr__, flush=True)
+
+
+def _progress_state(vessel_tree, steps_taken, max_step_size, branches_started, t0, n0):
+    el = time.time() - t0
+    n = max(steps_taken - n0, 1)
+    flagged = sum(1 for s in vessel_tree.steps if s.get('chamber'))
+    return (f"step {steps_taken}/{max_step_size}, {branches_started} branches, "
+            f"queue {len(vessel_tree.potential_branches)}, {el / 60:.1f} min, {el / n:.1f} s/step"
+            + (f", {flagged} steps in a chamber" if flagged else ""))
 
 def discard_empty_retrace_branch(vessel_tree, branch, branches_started):
     """Drop a branch whose first step retraces a committed centerline.
@@ -180,6 +195,10 @@ def trace_centerline_from_context(ctx: TracingContext) -> TracingResult:
     Prefer :func:`seqseg.api.run_tracing` when you want simple seeds instead of
     building ``potential_branches`` by hand.
     """
+    meter = None
+    if ctx.global_config.get("MEASURE_MEMORY", False) and ctx.disk_io and ctx.output_folder:
+        from .memory_meter import PeakMemory
+        meter = PeakMemory().__enter__()         # the tracing loop alone: not the sweep centerline before it
     tup = trace_centerline(
         ctx.output_folder,
         ctx.image_file,
@@ -203,6 +222,12 @@ def trace_centerline_from_context(ctx: TracingContext) -> TracingResult:
         new_seeds=ctx.new_seeds,
         save_resume_state=ctx.save_resume_state,
     )
+    if meter is not None:
+        from .memory_meter import append_record
+        meter.__exit__(None, None, None)
+        steps = [s for s in tup[5].steps if s.get("img_index") is not None]
+        append_record(os.path.join(ctx.output_folder, "memory_trace.json"),
+                      dict(meter.result, resumed=ctx.resume_state is not None, n_steps_predicted=len(steps)))
     return TracingResult(*tup)
 
 
@@ -508,9 +533,22 @@ def trace_centerline(
             allow_loops=allow_loops,
         )
 
+    # Progress on the terminal every PROGRESS_EVERY steps (0: off)
+    progress_every = int(global_config.get('PROGRESS_EVERY', 50) or 0)
+    progress_t0, progress_n0, progress_last = time.time(), steps_taken, steps_taken
+    if progress_every:
+        _progress(case, f"tracing from step {steps_taken} to {max_step_size}, "
+                        f"queue {len(vessel_tree.potential_branches)}")
+
     timer.lap("setup")
     # Main tracing loop: continue while there are potential branches to explore
     while run_loop and vessel_tree.potential_branches and steps_taken < max_step_size:
+
+        if (progress_every and steps_taken != progress_last
+                and (steps_taken - progress_n0) % progress_every == 0):
+            progress_last = steps_taken
+            _progress(case, _progress_state(vessel_tree, steps_taken, max_step_size,
+                                            branches_started, progress_t0, progress_n0))
 
         # Progress reporting: print step number and timestamp
         timer.lap("between_steps")
@@ -687,6 +725,13 @@ def trace_centerline(
             # Finalize probability prediction with proper image metadata
             prob_prediction = copy_settings(prob_prediction, cropped_volume)
             step_seg['prob_predicted_vessel'] = prob_prediction
+            if allow_writes and global_config.get('WRITE_PROBABILITIES', False):
+                # the probability this step adds to the assembly, so the assembly can be rebuilt
+                # (e.g. in another storage) without predicting again; the step keeps the file name
+                prob_dir = os.path.join(output_folder, 'predictions')
+                os.makedirs(prob_dir, exist_ok=True)
+                step_seg['prob_file'] = os.path.join(prob_dir, f'prob_{case}_{i}.mha')
+                sitk.WriteImage(prob_prediction, step_seg['prob_file'], True)
 
             # Connected component filtering: keep only vessel connected to center point
             seed = np.rint(np.array(size_extract)/2).astype(int).tolist()  # Center of extracted volume
@@ -885,6 +930,7 @@ def trace_centerline(
                                 (1/vessel_tree.steps[-(j+buffer)]
                                  ['radius'])**2
                                  )
+                            vessel_tree.steps[-(j+buffer)]['assembled'] = True  # in the assembly
                             (vessel_tree.steps[-(j+buffer)]
                              ['prob_predicted_vessel']) = None
                             vessel_tree.caps = (vessel_tree.caps
@@ -918,6 +964,7 @@ def trace_centerline(
                     step_seg['img_index'],
                     step_seg['img_size'],
                     step_seg['radius'])
+                step_seg['assembled'] = True
                 step_seg['prob_predicted_vessel'] = None
 
             timer.lap("assembly")
@@ -1198,6 +1245,7 @@ def trace_centerline(
                                     branch_step['img_size'],
                                     (1 / branch_step['radius']) ** 2
                                 )
+                                branch_step['assembled'] = True
                                 branch_step['prob_predicted_vessel'] = None
                                 vessel_tree.caps = (
                                     vessel_tree.caps + branch_step['caps']
@@ -1426,6 +1474,9 @@ def trace_centerline(
             stop_reason = 'max_steps'
         else:
             stop_reason = 'exhausted'
+    if progress_every:
+        _progress(case, "stopped (" + stop_reason + "): " + _progress_state(
+            vessel_tree, steps_taken, max_step_size, branches_started, progress_t0, progress_n0))
     loop_state = {
         'i': i,
         'branch': branch,
@@ -1487,6 +1538,7 @@ def trace_centerline(
                 loop_state['pre_flush']['pending'].append(
                     (vessel_tree.steps[-check],
                      vessel_tree.steps[-check]['prob_predicted_vessel']))
+            vessel_tree.steps[-check]['assembled'] = True
             vessel_tree.steps[-check]['prob_predicted_vessel'] = None  # Free memory
             check += 1
 

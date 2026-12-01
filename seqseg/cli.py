@@ -134,6 +134,10 @@ def _add_classic_trace_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("-pt_centerline", "--pt_centerline", default=50, type=int)
     p.add_argument("-num_seeds_centerline", "--num_seeds_centerline", default=1, type=int)
     p.add_argument("-write_steps", "--write_steps", default=0, type=int)
+    p.add_argument("-write_probs", "--write_probs", default=0, type=int,
+                   help="Write each step's probability (predictions/prob_<case>_<step>.mha, compressed) and nothing else per step")
+    p.add_argument("-measure_memory", "--measure_memory", default=0, type=int,
+                   help="Write the peak memory of the tracing loop alone (prediction and assembly) to memory_trace.json")
     p.add_argument("-extract_global_centerline", "--extract_global_centerline", default=0, type=int)
     p.add_argument("-cap_surface_cent", "--cap_surface_cent", default=0, type=int)
     p.add_argument("-assembly_threshold", "--assembly_threshold", default=0.5, type=float)
@@ -335,6 +339,10 @@ def _cmd_trace_batch(ns: argparse.Namespace) -> None:
     global_config = AlgorithmConfig.from_name(ns.config_name)
     print(f"\nUsing config file: {ns.config_name}")
     _apply_speed_args(ns, global_config)
+    if getattr(ns, "write_probs", 0):          # kept in the checkpoint config, so run continue keeps it
+        global_config["WRITE_PROBABILITIES"] = True
+    if getattr(ns, "measure_memory", 0):       # kept in the checkpoint config too
+        global_config["MEASURE_MEMORY"] = True
 
     dir_output0 = ns.outdir
     data_dir = ns.data_directory
@@ -408,6 +416,10 @@ def _cmd_trace_plus_batch(ns: argparse.Namespace) -> None:
     global_config = AlgorithmConfig.from_name(ns.config_name)
     print(f"Using config file: {ns.config_name}")
     _apply_speed_args(ns, global_config)
+    if getattr(ns, "write_probs", 0):          # kept in the checkpoint config, so run continue keeps it
+        global_config["WRITE_PROBABILITIES"] = True
+    if getattr(ns, "measure_memory", 0):       # kept in the checkpoint config too
+        global_config["MEASURE_MEMORY"] = True
 
     dir_output0 = ns.outdir
     data_dir = ns.data_directory
@@ -604,6 +616,10 @@ def _cmd_trace_single(ns: argparse.Namespace) -> None:
     global_config = AlgorithmConfig.from_name(ns.config_name)
     print(f"Using config file: {ns.config_name}")
     _apply_speed_args(ns, global_config)
+    if getattr(ns, "write_probs", 0):          # kept in the checkpoint config, so run continue keeps it
+        global_config["WRITE_PROBABILITIES"] = True
+    if getattr(ns, "measure_memory", 0):       # kept in the checkpoint config too
+        global_config["MEASURE_MEMORY"] = True
     print(f"Staged single-case data_dir: {data_dir}")
 
     testing_samples, directory_data = get_testing_samples(ns.train_dataset, data_dir)
@@ -1095,6 +1111,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_single.add_argument("--pt-centerline", default=50, type=int)
     p_single.add_argument("--num-seeds-centerline", default=1, type=int)
     p_single.add_argument("--write-steps", default=0, type=int)
+    p_single.add_argument("--write-probs", default=0, type=int,
+                          help="Write each step's probability (predictions/prob_<case>_<step>.mha) and nothing else per step")
+    p_single.add_argument("--measure-memory", default=0, type=int,
+                          help="Write the peak memory of the tracing loop alone (prediction and assembly) to memory_trace.json")
     p_single.add_argument("--extract-global-centerline", default=0, type=int)
     p_single.add_argument("--cap-surface-cent", default=0, type=int)
     p_single.add_argument("--assembly-threshold", default=0.5, type=float)
