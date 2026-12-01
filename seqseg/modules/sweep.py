@@ -58,7 +58,8 @@ def predict_volume(predictor, dir_image, scale=1):
     return pred_img, prob_prediction
 
 
-def run_global_segmentation(dir_image, model_folder, fold, scale=1, force_cpu=False):
+def run_global_segmentation(dir_image, model_folder, fold, scale=1, force_cpu=False,
+                            predict_options=None):
     """ Run global segmentation on a single image
 
     Parameters
@@ -73,6 +74,8 @@ def run_global_segmentation(dir_image, model_folder, fold, scale=1, force_cpu=Fa
         Scale factor
     force_cpu : bool
         If True, run nnU-Net inference on CPU even when a GPU is available.
+    predict_options : dict, optional
+        Speed options for :func:`seqseg.modules.fast_predict.configure_predictor`.
 
     Returns
     -------
@@ -82,5 +85,6 @@ def run_global_segmentation(dir_image, model_folder, fold, scale=1, force_cpu=Fa
         Probability image
     """
 
-    predictor = initialize_predictor(model_folder, fold, force_cpu=force_cpu)
+    predictor = initialize_predictor(model_folder, fold, force_cpu=force_cpu,
+                                     options=predict_options)
     return predict_volume(predictor, dir_image, scale=scale)

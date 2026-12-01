@@ -105,7 +105,9 @@ def select_inference_device(model_folder, force_cpu=False):
     return torch.device('cpu', 0)
 
 
-def initialize_predictor(model_folder, fold, force_cpu=False):
+def initialize_predictor(model_folder, fold, force_cpu=False, options=None):
+    """Load the nnU-Net predictor; ``options`` are the speed options of
+    :func:`seqseg.modules.fast_predict.configure_predictor` (none: as nnU-Net)."""
 
     from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
 
@@ -139,6 +141,10 @@ def initialize_predictor(model_folder, fold, force_cpu=False):
                     checkpoint_name=checkpoint_name,
                 )
                 print(f'Loaded checkpoint: {checkpoint_name} (fold {fold_id})')
+                from .fast_predict import configure_predictor, describe
+                configure_predictor(predictor, **(options or {}))
+                if options:
+                    print(f'Prediction options: {describe(predictor)}')
                 print('Done loading model, ready to predict')
                 return predictor
             except FileNotFoundError as error:

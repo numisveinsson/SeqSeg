@@ -35,6 +35,8 @@ from .tracing_functions import (SkipThisStepError, convert_seg_to_surfs,
 from .centerline import calc_centerline_fmm
 
 from .nnunet import initialize_predictor
+from .fast_predict import predict_options_from_config, describe as describe_predictor
+from .timing_log import trace_timer
 
 sys.stdout.flush()
 
@@ -427,11 +429,15 @@ def trace_centerline(
     if resume_state is not None:
         resume_state.apply_to(assembly_segs)
 
+    timer = trace_timer(output_folder, global_config)            # --time_log
+
     # Load neural network model (nnU-Net) for vessel segmentation prediction
     if not (seg_file and trace_seg):
-        predictor = initialize_predictor(model_folder, fold, force_cpu=force_cpu)
+        predictor = initialize_predictor(model_folder, fold, force_cpu=force_cpu,
+                                         options=predict_options_from_config(global_config))
     else:
         print('No need to load model, we are using a given segmentation')
+    timer.lap("load_model")
 
     # Initialize tracking variables for the main tracing loop
     branch = 0                                                  # Current active branch index
@@ -502,10 +508,12 @@ def trace_centerline(
             allow_loops=allow_loops,
         )
 
+    timer.lap("setup")
     # Main tracing loop: continue while there are potential branches to explore
     while run_loop and vessel_tree.potential_branches and steps_taken < max_step_size:
 
         # Progress reporting: print step number and timestamp
+        timer.lap("between_steps")
         print(f"\n*** Step number {i} ***")
         print(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()))
 
@@ -610,6 +618,7 @@ def trace_centerline(
                 cropped_volume = extract_volume(reader_im,
                                                 index_extract,
                                                 size_extract)
+                timer.lap("crop")
 
                 volume_fn = (output_folder +
                              'volumes/volume_'+case+'_'+str(i)+'.mha')
@@ -644,6 +653,9 @@ def trace_centerline(
                                                                     None,
                                                                     None,
                                                                     True)
+                    timer.lap("predict")
+                    timer.split("predict", "predict_network",
+                                getattr(predictor, "seqseg_last_network_s", 0.0))
                     print(f"""Prediction time:
                           {(time.time() - start_time_pred):.3f} s""")
 
@@ -659,6 +671,7 @@ def trace_centerline(
                                               index_extract,
                                               size_extract)
                     predicted_vessel = sitk.GetArrayFromImage(pred_img)
+                    timer.lap("crop")
 
                     # For pre-segmented data, probability equals binary segmentation
                     prob_prediction = pred_img
@@ -682,6 +695,7 @@ def trace_centerline(
             # print("Now the components are: ")
             # labels, means = connected_comp_info(predicted_vessel, True)
             pd_fn = output_folder + 'predictions/seg_'+case+'_'+str(i)+'.mha'
+            timer.lap("components")
             if take_time:
                 print("\n Prediction, forward pass: " +
                       str(time.time() - start_time_loc) + " s\n")
@@ -734,6 +748,7 @@ def trace_centerline(
 
             surface_smooth = get_largest_connected_polydata(surface_smooth)  # Keep only main component
 
+            timer.lap("surface")
             if take_time:
                 print("\n Calc and smooth surface: "
                       + str(time.time() - start_time_loc) + " s\n")
@@ -830,6 +845,7 @@ def trace_centerline(
                 # write_centerline(centerline_poly, cfn)
                 write_vtk_polydata(centerline_poly, cfn)
                 write_vtk_polydata(surface_smooth, sfn)
+            timer.lap("centerline")
             if take_time:
                 print("\n Calc centerline: "
                       + str(time.time() - start_time_loc) + " s\n")
@@ -904,6 +920,7 @@ def trace_centerline(
                     step_seg['radius'])
                 step_seg['prob_predicted_vessel'] = None
 
+            timer.lap("assembly")
             # Print polydata surfaces,cents together for animation
             if allow_writes and animation and write_samples:
                 # print('Animation step added')
@@ -937,6 +954,7 @@ def trace_centerline(
                                              mega_sub=(global_config
                                                        ['MEGA_SUBVOLUME']))
 
+            timer.lap("next_points")
             if take_time:
                 print("\n Calc next point: " +
                       str(time.time() - start_time_loc) + " s\n")
@@ -1031,11 +1049,13 @@ def trace_centerline(
                 raise SkipThisStepError(
                     "No next points, stop here"
                 )
+            timer.lap("branching")
             print("\n   This location done: "
                   + f"{time.time() - start_time_loc:.3f} s\n")
 
         # Exception handling: process failed steps and attempt recovery
         except Exception as e:
+            timer.lap("failed_step")
             print(e)
 
             # Save debug information with available data for error analysis
@@ -1469,6 +1489,11 @@ def trace_centerline(
                      vessel_tree.steps[-check]['prob_predicted_vessel']))
             vessel_tree.steps[-check]['prob_predicted_vessel'] = None  # Free memory
             check += 1
+
+    timer.lap("final_flush")
+    timer.write(steps_taken=int(steps_taken),
+                predictor=(describe_predictor(predictor)
+                           if not (seg_file and trace_seg) else None))
 
     # Return all collected results and final state
     return (list_centerlines,    # VTK polydata centerlines for each branch

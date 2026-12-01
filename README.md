@@ -91,6 +91,7 @@ The tutorial uses `-config_name aorta_tutorial` for its sample scan. The trainer
 | Train | [Training](docs/training.md) | Train nnU-Net models on a new dataset |
 | Understand | [Algorithm Overview](docs/algorithm.md) | Methodology, workflow, and training strategy |
 | Understand | [Performance & Benchmarks](docs/benchmarks.md) | Accuracy, timing, and qualitative comparisons |
+| Run | [Prediction speed](docs/speed.md) | Batched prediction, TTA and tile options, timing log |
 | Integrate | [API](docs/api.md) | Call tracing from Python |
 | Integrate | [Research & Development](docs/development.md) | SimVascular, 3D Slicer, and repository layout |
 

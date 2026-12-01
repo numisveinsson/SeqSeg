@@ -66,6 +66,8 @@ STOP_RADIUS: 0.46                 # Stop tracing if radius drops below this (mm)
 CENTERLINE_EXTRACTION_VMTK: False # Use VMTK (True) or the built-in method (False)
 ```
 
+Prediction speed options (`--batched_predict`, `--tta`, `--tile_step_size`, `--time_log`; keys `BATCHED_PREDICT`, `TTA`, `TILE_STEP_SIZE`, `TIME_LOG`) are in [Prediction speed](speed.md).
+
 How far the trace runs is set on the command line: `-max_n_steps` (default 1000), `-max_n_branches` (default 100), and `-max_n_steps_per_branch` (default 100). The YAML key `MAX_STEPS_BRANCH` is not read. The tutorial sets the three flags much lower so the example finishes quickly.
 
 ## Your own config

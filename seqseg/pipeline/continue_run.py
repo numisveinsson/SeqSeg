@@ -94,6 +94,7 @@ def run_continue(
     max_n_branches: Optional[int] = None,
     max_n_steps_per_branch: Optional[int] = None,
     force_cpu: Optional[bool] = None,
+    config_overrides: Optional[dict] = None,
 ) -> TracingResult:
     """Continue the run saved in ``{case_dir}/checkpoint`` for ``extra_steps`` steps.
 
@@ -101,6 +102,9 @@ def run_continue(
     initialization seeds once the open branch ends. Outputs are written as in
     the original run, named with the new total step count, and the checkpoint
     is replaced so the run can be continued again.
+
+    ``config_overrides`` replace run-config keys for this continuation (e.g.
+    the prediction speed options); they are saved with the new checkpoint.
     """
     t0 = time.time()
     if extra_steps < 0:
@@ -109,6 +113,8 @@ def run_continue(
     ckpt = load_checkpoint(case_dir)
     m = dict(ckpt.manifest)
     global_config = AlgorithmConfig(ckpt.config)
+    if config_overrides:
+        global_config.update(config_overrides)
     case = m["case"]
 
     new_steps = seeds_to_steps(seeds or [])

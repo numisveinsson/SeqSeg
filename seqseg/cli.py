@@ -173,6 +173,55 @@ def _add_classic_trace_args(p: argparse.ArgumentParser) -> None:
         type=str,
         help="Path to an initial segmentation; SeqSeg output is merged into it",
     )
+    _add_speed_args(p)
+
+
+# ------------------------------------------------ prediction speed / timing
+_SPEED_ARG_KEYS = {
+    "batched_predict": "BATCHED_PREDICT",
+    "tta": "TTA",
+    "tile_step_size": "TILE_STEP_SIZE",
+    "time_log": "TIME_LOG",
+}
+
+
+def _add_speed_args(p: argparse.ArgumentParser) -> None:
+    """Prediction speed and timing flags (all off by default; unset flags keep
+    the run config's values)."""
+    p.add_argument(
+        "--batched_predict", "--batched-predict", dest="batched_predict",
+        action="store_true", default=None,
+        help="Batch the nnU-Net tiles and mirror flips of a crop (same result "
+             "as nnU-Net to float rounding; much faster for small patches)",
+    )
+    p.add_argument(
+        "--tta", choices=["all", "xy", "none"], default=None,
+        help="Mirror test-time augmentation: all (8 passes, nnU-Net default), "
+             "xy (4, last two axes) or none (1). Changes results",
+    )
+    p.add_argument(
+        "--tile_step_size", "--tile-step-size", dest="tile_step_size",
+        type=float, default=None,
+        help="Sliding-window tile step as a fraction of the patch (nnU-Net "
+             "default 0.5); larger = fewer tiles on large crops. Changes results",
+    )
+    p.add_argument(
+        "--time_log", "--time-log", dest="time_log",
+        action="store_true", default=None,
+        help="Write timing.json (wall time per trace stage) in each case folder",
+    )
+
+
+def _apply_speed_args(ns: argparse.Namespace, global_config) -> dict:
+    """Copy the speed flags that were given into ``global_config``; returns them."""
+    given = {}
+    for attr, key in _SPEED_ARG_KEYS.items():
+        v = getattr(ns, attr, None)
+        if v is not None:
+            given[key] = v
+    for k, v in given.items():
+        global_config[k] = v
+    return given
 
 
 def _add_plus_trace_args(p: argparse.ArgumentParser) -> None:
@@ -285,6 +334,7 @@ def _cmd_trace_batch(ns: argparse.Namespace) -> None:
     t0 = time.time()
     global_config = AlgorithmConfig.from_name(ns.config_name)
     print(f"\nUsing config file: {ns.config_name}")
+    _apply_speed_args(ns, global_config)
 
     dir_output0 = ns.outdir
     data_dir = ns.data_directory
@@ -357,6 +407,7 @@ def _cmd_trace_plus_batch(ns: argparse.Namespace) -> None:
     t0 = time.time()
     global_config = AlgorithmConfig.from_name(ns.config_name)
     print(f"Using config file: {ns.config_name}")
+    _apply_speed_args(ns, global_config)
 
     dir_output0 = ns.outdir
     data_dir = ns.data_directory
@@ -552,6 +603,7 @@ def _cmd_trace_single(ns: argparse.Namespace) -> None:
 
     global_config = AlgorithmConfig.from_name(ns.config_name)
     print(f"Using config file: {ns.config_name}")
+    _apply_speed_args(ns, global_config)
     print(f"Staged single-case data_dir: {data_dir}")
 
     testing_samples, directory_data = get_testing_samples(ns.train_dataset, data_dir)
@@ -640,6 +692,7 @@ def _cmd_trace_continue(ns: argparse.Namespace) -> None:
         max_n_branches=ns.max_n_branches,
         max_n_steps_per_branch=ns.max_n_steps_per_branch,
         force_cpu=True if ns.force_cpu else None,
+        config_overrides=_apply_speed_args(ns, {}) or None,
     )
     print("\nTotal calculation time for run continue: ")
     print(f"{((time.time() - t0) / 60):.2f} min\n")
@@ -1108,6 +1161,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="If set, copy this seeds.json; first case name must match image stem "
         "unless JSON is edited after staging",
     )
+    _add_speed_args(p_single)
     p_single.set_defaults(_handler=_cmd_trace_single)
 
     p_continue = run_sub.add_parser(
@@ -1175,6 +1229,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Force nnU-Net inference on CPU even if a GPU is available",
     )
+    _add_speed_args(p_continue)
     p_continue.set_defaults(_handler=_cmd_trace_continue)
 
     p_global = run_sub.add_parser(

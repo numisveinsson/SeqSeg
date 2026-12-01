@@ -21,6 +21,7 @@ from seqseg.modules.simvascular import (
     write_simvascular_proj,
 )
 from seqseg.modules.sweep import run_global_segmentation
+from seqseg.modules.fast_predict import predict_options_from_config
 from seqseg.modules.tracing import TracingContext, trace_centerline_from_context
 from seqseg.pipeline.directories import create_case_directories
 from seqseg.pipeline.done import (
@@ -137,6 +138,7 @@ def run_plus_batch(
                     fold=global_fold,
                     scale=global_scale,
                     force_cpu=force_cpu,
+                    predict_options=predict_options_from_config(global_config),
                 )
                 write_probability = True
         create_case_directories(dir_output, write_samples, simvascular=simvascular)
