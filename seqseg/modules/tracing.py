@@ -1490,10 +1490,11 @@ def trace_centerline(
             vessel_tree.steps[-check]['prob_predicted_vessel'] = None  # Free memory
             check += 1
 
-    timer.lap("final_flush")
-    timer.write(steps_taken=int(steps_taken),
-                predictor=(describe_predictor(predictor)
-                           if not (seg_file and trace_seg) else None))
+    if timer.enabled:
+        timer.lap("final_flush")
+        timer.write(steps_taken=int(steps_taken),
+                    predictor=(describe_predictor(predictor)
+                               if not (seg_file and trace_seg) else None))
 
     # Return all collected results and final state
     return (list_centerlines,    # VTK polydata centerlines for each branch

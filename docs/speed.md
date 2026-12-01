@@ -48,4 +48,18 @@ At sides 25 and 43 the crop is one tile, so `tile step 0.75` runs the same code 
 
 In whole traces (the step logs of a 400-step aorta run and a 300-step coronary run), prediction was 92 % and 67 % of the step time. The rest of a step (crop, components, surface, local centerline, assembly) is 0.04–0.05 s. About 15–25 % of the trace wall time falls between steps (failed steps, branch ends, assembly flushes). `--time_log` splits it up. The sweep centerline at the start of SeqSeg+ is a fixed 1–1.5 minutes per case.
 
+## Whole runs
+
+SeqSeg+ for 200 steps on MPS, with the sweep loaded from an earlier run (`--global_seg_dir`), so the times cover the sweep centerline and the trace. Distance is from the output surface to the ground-truth surface. The median is used because vessels outside the ground-truth model inflate the mean.
+
+| | aorta, nnU-Net | aorta, batched | aorta, batched + `tta none` | coronary, nnU-Net | coronary, batched | coronary, batched + `tta none` |
+|---|---|---|---|---|---|---|
+| whole run | 1220 s | 1170 s | 356 s | 362 s | 233 s | 265 s |
+| trace | 1054 s | 999 s | 196 s | 210 s | 102 s | 111 s |
+| network | 856 s | 791 s | 57 s | 103 s | 13 s | 4 s |
+| median distance to ground truth | 0.58 mm | 0.58 mm | 0.58 mm | 0.163 mm | 0.163 mm | 0.162 mm |
+| Dice vs nnU-Net run | — | 1.000 | 0.970 | — | 1.000 | 0.971 |
+
+The cases are a VMR abdominal aortic aneurysm (`Dataset049`, 0.0395 cm grid) and ASOCA Normal_1 (`Dataset004`, 0.3 mm grid). Batched runs trace exactly the same steps as plain nnU-Net. Without mirroring the path changes slightly; on these two cases the surface stayed as close to the ground truth. That is one case each: check `--tta none` on your test set before using it for results. On the coronary run, the remaining trace time is the per-step local centerline (~50 s) and the assembly (~15 s).
+
 A CUDA GPU speeds up the aorta models without any option. nnU-Net also uses mixed precision there; it does not on MPS, and fp16 gave no speed-up on MPS here.

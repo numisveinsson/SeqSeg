@@ -57,8 +57,9 @@ def _plans():
     }
 
 
-def _predictor(**options):
-    """A CPU nnU-Net predictor with a tiny random network (fixed seed)."""
+def _predictor(configure=True, **options):
+    """A CPU nnU-Net predictor with a tiny random network (fixed seed);
+    ``configure=False``: untouched, as nnU-Net builds it."""
     from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
     from nnunetv2.utilities.get_network_from_plans import get_network_from_plans
     from nnunetv2.utilities.plans_handling.plans_handler import PlansManager
@@ -78,7 +79,7 @@ def _predictor(**options):
                     "numTraining": 1, "file_ending": ".nii.gz"}
     pr.manual_initialization(net, pm, cm, [net.state_dict()], dataset_json,
                              "nnUNetTrainer", (0, 1, 2))
-    return configure_predictor(pr, **options)
+    return configure_predictor(pr, **options) if configure else pr
 
 
 def _img(shape, seed=0):
@@ -117,6 +118,19 @@ def test_defaults_leave_the_predictor_alone():
     assert "_internal_predict_sliding_window_return_logits" not in vars(pr)
     _predict(pr, _img((6, 9, 7)))
     assert pr.seqseg_last_network_s > 0
+
+
+@pytest.mark.parametrize("shape", [(6, 9, 7), (21, 30, 17)])
+def test_default_output_is_bit_identical_to_nnunet(shape):
+    raw = _predictor(configure=False)
+    default = _predictor()                                   # what SeqSeg now loads
+    from seqseg.modules.fast_predict import predict_options_from_config
+    assert predict_options_from_config({"SEGMENTATION": True, "TIME_ANALYSIS": False}) == {}
+    img = _img(shape, seed=3)
+    seg0, prob0 = _predict(raw, img)
+    seg1, prob1 = _predict(default, img)
+    np.testing.assert_array_equal(prob0, prob1)
+    np.testing.assert_array_equal(seg0, seg1)
 
 
 def test_tta_and_tile_step():
