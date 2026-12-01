@@ -405,6 +405,12 @@ class VesselTree:
             prefix = branch_ids[: min(n_mother, len(branch_ids))]
             return prefix + [sid for sid in tracing_ids if sid not in prefix]
 
+        # A branch started from an initialization seed has no mother: seeds
+        # are queued with connection [0, 0] only as a placeholder, so the
+        # connector would be the first seed and the path would run from it.
+        if self.steps[tracing_ids[0]].get('init_seed'):
+            return list(tracing_ids)
+
         mother_branch = None
         connector_pos = None
         for b_idx, br in enumerate(self.branches):
