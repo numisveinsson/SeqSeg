@@ -1,5 +1,8 @@
 """Automatic targets stay in the lumen, and backtracking does too."""
 
+import contextlib
+import io
+
 import numpy as np
 import SimpleITK as sitk
 
@@ -145,6 +148,56 @@ def test_backtracking_in_a_thin_tube_stays_inside_the_mask():
     for point in pulled[1:]:
         index = image.TransformPhysicalPointToIndex(point.tolist())
         assert inside[index[0], index[1], index[2]]
+
+
+def test_cycle_check_flags_a_walk_that_cycles_without_stalling():
+    # The y gradient flips sign between two samples, so the walk bounces
+    # there and never nears the seed. Each bounce moves 0.01 mm, so the
+    # stall check misses it and the walk runs to the step cap.
+    n = 40
+    image = sitk.GetImageFromArray(np.ones((n, n, n), dtype=np.uint8))
+    image.SetSpacing((0.5, 0.5, 0.5))
+    ys = np.arange(n) * 0.5
+    gradient = np.zeros((3, n, n, n), dtype=np.float32)
+    gradient[1] = np.sign(ys - 10.005)[None, :, None]
+    inward = np.full((n, n, n), 2.0)
+    seed = np.array([10.0, 18.0, 10.0])
+    target = np.array([10.0, 2.0, 10.0])
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        points, success = backtracking_gradient(
+            gradient, inward, image, seed, target, verbose=False)
+    log = out.getvalue()
+
+    # Log-only: the walk still runs to the cap and fails as before.
+    assert not success
+    assert len(points) == 100001
+    assert "BACKTRACK_CAP" in log
+    line = next(l for l in log.splitlines() if "BACKTRACK_CYCLE" in l)
+    assert "outcome cap" in line
+    # It would have stopped long before the cap.
+    would_stop = int(line.split("would stop at step ")[1].split()[0])
+    assert would_stop < 5000
+
+
+def test_cycle_check_is_quiet_on_a_normal_walk():
+    seg = _tube(radius=1.0)
+    image = _image_from_xyz(seg)
+    inside = seg > 0
+    inward = _inscribed_distance(image)
+    xs = np.arange(seg.shape[0], dtype=np.float64)[:, None, None]
+    arrival = np.where(inside, np.broadcast_to(xs, seg.shape), 0.0)
+    gradient = masked_world_frame_gradient(
+        arrival, inside, inward, (1.0, 1.0, 1.0), _IDENTITY)
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        _, success = backtracking_gradient(
+            gradient, inward, image, np.array([6.0, 6.0, 6.0]),
+            np.array([32.0, 6.0, 7.0]), verbose=False)
+    assert success
+    assert "BACKTRACK_CYCLE" not in out.getvalue()
 
 
 def test_cluster_map_starts_the_wave_at_the_given_seed():

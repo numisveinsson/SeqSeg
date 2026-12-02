@@ -1363,6 +1363,21 @@ def backtracking_gradient(gradient, distance_map_surf_np,
     stall = 0
     walk_start = time.perf_counter()
 
+    # Cycle check, log-only for now. A walk that cycles among a few
+    # positions keeps moving, so the stall check misses it, but it stops
+    # entering voxels it has not visited. A normal walk enters a new voxel
+    # at least every voxel_steps steps (one voxel diagonal at step_size).
+    # The check notes where it would stop and lets the walk go on, so a
+    # run shows whether stopping there would lose walks that succeed.
+    visited = {current_index}
+    since_new = 0
+    longest_since_new = 0
+    voxel_steps = (math.sqrt(3.0) * float(max(seg_img.GetSpacing()))
+                   / step_size)
+    max_since_new = int(math.ceil(10.0 * voxel_steps))
+    cycle_step = None
+    cycle_time = None
+
     while (np.linalg.norm(current - seed) > tol * relax_factor
            and len(points) < max_number_points):
         gradient_current = interpolate_gradient(gradient, current, seg_img)
@@ -1408,6 +1423,33 @@ def backtracking_gradient(gradient, distance_map_surf_np,
         tol = max(_inscribed_radius(distance_map_surf_np, current_index),
                   min_tol)
         points.append(current.copy())
+
+        if current_index in visited:
+            since_new += 1
+            longest_since_new = max(longest_since_new, since_new)
+            if since_new > max_since_new and cycle_step is None:
+                cycle_step = len(points)
+                cycle_time = time.perf_counter() - walk_start
+        else:
+            visited.add(current_index)
+            since_new = 0
+
+    if cycle_step is not None:
+        # Printed even without verbose; grep "BACKTRACK_CYCLE". The
+        # outcome is how the walk really ended: "success" here means the
+        # cycle check would have failed a walk that succeeds.
+        if len(points) == max_number_points:
+            outcome = "cap"
+        elif success:
+            outcome = "success"
+        else:
+            outcome = "fail"
+        print(f"   BACKTRACK_CYCLE: would stop at step {cycle_step} "
+              f"({cycle_time:.2f} s, limit {max_since_new} steps with no "
+              f"new voxel); walk ran {len(points)} steps in "
+              f"{time.perf_counter() - walk_start:.2f} s, "
+              f"longest run {longest_since_new}, "
+              f"{len(visited)} voxels, outcome {outcome}")
 
     if len(points) == max_number_points:
         # Printed even without verbose: a walk that cycles without
