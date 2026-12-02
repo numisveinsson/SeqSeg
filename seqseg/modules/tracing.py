@@ -23,6 +23,7 @@ from .vtk_functions import (points2polydata, write_geo, smooth_surface,
 from .assembly import (Segmentation, VesselTree, print_error,
                        create_step_dict, get_old_ref_point)
 
+from .branch_stats import format_branch_summary
 from .simvascular import create_pth, path_calculation_number_for_control_count
 from .simvascular_contour import contour_stride_for_branch_steps, write_ctgr_for_pth
 
@@ -91,11 +92,14 @@ def _progress(case, msg):
     print(f"[progress] {time.strftime('%H:%M:%S')} {case}: {msg}", file=sys.__stderr__, flush=True)
 
 
-def _progress_state(vessel_tree, steps_taken, max_step_size, branches_started, t0, n0):
+def _progress_state(vessel_tree, steps_taken, max_step_size, branches_started, t0, n0,
+                    pending_step=None):
     el = time.time() - t0
     n = max(steps_taken - n0, 1)
     flagged = sum(1 for s in vessel_tree.steps if s.get('chamber'))
-    return (f"step {steps_taken}/{max_step_size}, {branches_started} branches, "
+    kept = vessel_tree.branch_summary(pending_step=pending_step)['branches_kept']
+    return (f"step {steps_taken}/{max_step_size}, {kept} branches "
+            f"({branches_started} started), "
             f"queue {len(vessel_tree.potential_branches)}, {el / 60:.1f} min, {el / n:.1f} s/step"
             + (f", {flagged} steps in a chamber" if flagged else ""))
 
@@ -523,7 +527,10 @@ def trace_centerline(
                 branches_started += 1
     if new_branch and branches_started > max_n_branches:
         print(f"Max number of branches reached: {max_n_branches} "
-              f"({branches_started} started)")
+              f"({branches_started} started; "
+              + format_branch_summary(vessel_tree.branch_summary(
+                  pending_step=i, branches_started=branches_started))
+              + ")")
         run_loop = False
         stop_reason = 'max_branches'
 
@@ -558,7 +565,8 @@ def trace_centerline(
                 and (steps_taken - progress_n0) % progress_every == 0):
             progress_last = steps_taken
             _progress(case, _progress_state(vessel_tree, steps_taken, max_step_size,
-                                            branches_started, progress_t0, progress_n0))
+                                            branches_started, progress_t0, progress_n0,
+                                            pending_step=i))
 
         # Progress reporting: print step number and timestamp
         timer.lap("between_steps")
@@ -1467,6 +1475,9 @@ def trace_centerline(
                 print("Number of steps are: ", len(vessel_tree.steps))
                 print("Steps taken: ", steps_taken)
                 print("Branches started: ", branches_started)
+                print("Branches: " + format_branch_summary(
+                    vessel_tree.branch_summary(
+                        pending_step=i, branches_started=branches_started)))
                 print("Connections of branches are: ",
                       vessel_tree.bifurcations)
                 print("Number of potentials left are: ",
@@ -1475,7 +1486,11 @@ def trace_centerline(
                 # Check if end prematurely. Discarded branches stay in this count.
                 if branches_started > max_n_branches:
                     print(f"Max number of branches reached: {max_n_branches} "
-                          f"({branches_started} started)")
+                          f"({branches_started} started; "
+                          + format_branch_summary(vessel_tree.branch_summary(
+                              pending_step=i,
+                              branches_started=branches_started))
+                          + ")")
                     stop_reason = 'max_branches'
                     break
 
@@ -1486,7 +1501,8 @@ def trace_centerline(
             stop_reason = 'exhausted'
     if progress_every:
         _progress(case, "stopped (" + stop_reason + "): " + _progress_state(
-            vessel_tree, steps_taken, max_step_size, branches_started, progress_t0, progress_n0))
+            vessel_tree, steps_taken, max_step_size, branches_started, progress_t0, progress_n0,
+            pending_step=i))
     loop_state = {
         'i': i,
         'branch': branch,
@@ -1499,6 +1515,11 @@ def trace_centerline(
                         if stop_reason in ('max_steps', 'max_branches')
                         else 'needs_new_branch'),
     }
+    # What is left in the tree. ``branches_started`` above also counts
+    # restarted branches, and the last branch can hold only step ``i``.
+    loop_state['branch_summary'] = vessel_tree.branch_summary(
+        pending_step=i, branches_started=branches_started)
+    print("Branches: " + format_branch_summary(loop_state['branch_summary']))
 
     # Write out remaining unprocessed potential branch points for analysis
     if len(vessel_tree.potential_branches) > 0:
