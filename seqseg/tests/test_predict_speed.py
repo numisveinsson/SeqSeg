@@ -103,8 +103,13 @@ def test_batched_equals_nnunet(shape, mirror, batch_voxels):
     seg0, (prob0) = _predict(base, img)
     seg1, (prob1) = _predict(fast, img)
     assert prob0.shape == prob1.shape == (2, *shape)
-    assert np.abs(prob0 - prob1).max() < 1e-3
-    away = np.abs(prob0[1] - 0.5) > 1e-3
+    # Both paths sum tiles into nnU-Net's float16 buffer. Batched convolutions can
+    # differ from single-tile ones in the last float32 bits (x86 Linux does, macOS
+    # arm64 does not), and float16 rounds logits of 16-32 to steps of ~0.016, which
+    # moves a probability by up to ~0.004. A misplaced tile or flip is far bigger.
+    tol = 5e-3
+    assert np.abs(prob0 - prob1).max() < tol
+    away = np.abs(prob0[1] - 0.5) > tol
     np.testing.assert_array_equal(seg0[away], seg1[away])
     assert 0.02 < prob0[1].mean() < 0.98                      # not a trivial output
     # a second call (weights loaded once, gaussian cached) gives the same
