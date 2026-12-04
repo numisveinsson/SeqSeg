@@ -2,7 +2,10 @@
 ![test seqseg build](https://github.com/numisveinsson/SeqSeg/actions/workflows/test.yml/badge.svg)
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/numisveinsson/SeqSeg/main/seqseg/assets/seqseg_logo.png" alt="SeqSeg — Sequential Vessel Segmentation" width="480"/><br/>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/numisveinsson/SeqSeg/main/assets/brand/logo/seqseg-logo-dark.png"/>
+    <img src="https://raw.githubusercontent.com/numisveinsson/SeqSeg/main/assets/brand/logo/seqseg-logo.png" alt="SeqSeg — Sequential Vessel Segmentation" width="480"/>
+  </picture><br/>
   <img src="https://raw.githubusercontent.com/numisveinsson/SeqSeg/main/seqseg/assets/coronary.png" alt="Example coronary segmentation (SeqSeg)" width="260"/>
 </p>
 
