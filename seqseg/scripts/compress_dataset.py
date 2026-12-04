@@ -167,7 +167,10 @@ def compress_image(path: Path, tmp: Path, downcast: bool, level: int, already: b
             new = sitk.GetImageFromArray(arr.astype(dt))
             new.CopyInformation(img)
             for k in img.GetMetaDataKeys():
-                new.SetMetaData(k, img.GetMetaData(k))
+                # ITK_* keys are added by the reader, not stored in the file;
+                # writing them back would only grow the header.
+                if not k.startswith("ITK_"):
+                    new.SetMetaData(k, img.GetMetaData(k))
             out = new
             note = f"{arr.dtype}->{np.dtype(dt).name}"
     if already and not note:
