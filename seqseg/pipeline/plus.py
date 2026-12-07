@@ -14,7 +14,11 @@ from seqseg.modules import sitk_functions as sf
 from seqseg.modules import vtk_functions as vf
 from seqseg.modules.assembly import calc_centerline_global
 from seqseg.modules.capping import cap_surface
-from seqseg.modules.checkpoint import seeds_to_lists, try_save_checkpoint
+from seqseg.modules.checkpoint import (
+    checkpoint_dir,
+    seeds_to_lists,
+    try_save_checkpoint,
+)
 from seqseg.modules.datasets import get_testing_samples
 from seqseg.modules.simvascular import (
     write_simvascular_model,
@@ -24,6 +28,13 @@ from seqseg.modules.sweep import run_global_segmentation
 from seqseg.modules.fast_predict import predict_options_from_config
 from seqseg.modules.tracing import TracingContext, trace_centerline_from_context
 from seqseg.pipeline.directories import create_case_directories
+from seqseg.pipeline.records import (
+    CaseOutputs,
+    finish_case_record,
+    record_case_inputs,
+    record_trace_logs,
+    write_run_record,
+)
 from seqseg.pipeline.done import (
     case_name_from_sample,
     mark_case_done,
@@ -66,6 +77,9 @@ def run_plus_batch(
     config_name: Optional[str] = None,
     start_time_global: float,
 ) -> None:
+    # The arguments, for runs/{time}_{pid}.json (first statement on purpose).
+    run_params = {k: v for k, v in locals().items() if k != "global_config"}
+    run_record = None
     if not global_seg_dir and not dir_model_weights_global:
         raise ValueError(
             "Global model weights or global_seg_dir is required"
@@ -89,6 +103,12 @@ def run_plus_batch(
                 test_case, directory_data, dir_output0, img_format, seqseg_test_name
             )
         )
+        if run_record is None:
+            run_record = write_run_record(
+                dir_output0, "plus", run_params, global_config
+            )
+        outputs = CaseOutputs(dir_output, dir_output0, case, "plus", run_record)
+        outputs.start()
 
         # SEGMENTATION skips the local nnU-Net predictor. The global model
         # is still included when this run predicts the sweep from weights.
@@ -106,6 +126,7 @@ def run_plus_batch(
             model_specs,
             explicit_spacing=resample_spacing,
         )
+        record_case_inputs(outputs, dir_output, dir_image, dir_seg)
 
         if global_seg_dir:
             ref_image_for_seg = sitk.ReadImage(dir_image)
@@ -142,16 +163,25 @@ def run_plus_batch(
                 )
                 write_probability = True
         create_case_directories(dir_output, write_samples, simvascular=simvascular)
-        sitk.WriteImage(pred_sweep, dir_output + case + "_sweep_seg.mha", True)
+        sitk.WriteImage(
+            pred_sweep,
+            outputs.record("sweep_segmentation", dir_output + case + "_sweep_seg.mha"),
+            True,
+        )
         if write_probability:
             sitk.WriteImage(
                 prob_pred_sweep,
-                dir_output + case + "_sweep_probability.mha", True,
+                outputs.record("sweep_probability",
+                               dir_output + case + "_sweep_probability.mha"),
+                True,
             )
+        if global_seg_dir:
+            outputs.note(sweep_source=os.path.abspath(binary_path))
         sweep_surface = vf.evaluate_surface(pred_sweep, 1)
         vf.write_vtk_polydata(
             sweep_surface,
-            dir_output + case + "_sweep_surface_nonsmooth.vtp",
+            outputs.record("sweep_surface_nonsmooth",
+                           dir_output + case + "_sweep_surface_nonsmooth.vtp"),
         )
         sweep_surface_smooth = vf.taubin_smooth_polydata(
             sweep_surface, it=75, mu1=0.5, mu2=0.51
@@ -159,7 +189,7 @@ def run_plus_batch(
         sweep_surface_smooth = vf.compute_polydata_normals(sweep_surface_smooth)
         vf.write_vtk_polydata(
             sweep_surface_smooth,
-            dir_output + case + "_sweep_surface.vtp",
+            outputs.record("sweep_surface", dir_output + case + "_sweep_surface.vtp"),
         )
         if simvascular:
             vf.write_image_as_vti(
@@ -177,7 +207,8 @@ def run_plus_batch(
         if sweep_centerline is not None:
             vf.write_vtk_polydata(
                 sweep_centerline,
-                dir_output + case + "_sweep_centerline.vtp",
+                outputs.record("sweep_centerline",
+                               dir_output + case + "_sweep_centerline.vtp"),
             )
         else:
             print("Sweep centerline extraction failed in initialization")
@@ -200,7 +231,7 @@ def run_plus_batch(
             start_seg = prob_pred_sweep
 
         if not global_config.get("DEBUG", False):
-            sys.stdout = open(dir_output + "/out.txt", "w")
+            sys.stdout = open(outputs.record("log", dir_output + "/out.txt"), "w")
         else:
             print("Start tracing with debug mode on")
 
@@ -255,6 +286,9 @@ def run_plus_batch(
             "initial_seeds": seeds_to_lists(initial_seeds),
         }
         try_save_checkpoint(dir_output, tr, manifest, global_config, user_start_seg)
+        if os.path.isdir(checkpoint_dir(dir_output)):
+            outputs.record("checkpoint", checkpoint_dir(dir_output))
+        record_trace_logs(outputs, dir_output)
 
         finish_plus_case(
             tr,
@@ -274,7 +308,9 @@ def run_plus_batch(
             assembly_threshold=assembly_threshold,
             simvascular=simvascular,
             start_time_global=start_time_global,
+            outputs=outputs,
         )
+        finish_case_record(outputs, "done", tr=tr, params=manifest)
         mark_case_done(
             dir_output0,
             done,
@@ -306,8 +342,13 @@ def finish_plus_case(
     assembly_threshold: float,
     simvascular: bool,
     start_time_global: float,
+    outputs: Optional[CaseOutputs] = None,
 ) -> None:
-    """Write segmentation, surfaces, and centerlines for one traced case."""
+    """Write segmentation, surfaces, and centerlines for one traced case.
+
+    Each product written is noted in ``outputs`` (``case.json``).
+    """
+    rec = outputs.record if outputs is not None else (lambda _kind, path: path)
     cent_max_spacing = global_config.get("CENT_MAX_SPACING", None)
     centerlines = tr.centerlines
     surfaces = tr.surfaces
@@ -380,7 +421,8 @@ def finish_plus_case(
     )
     sitk.WriteImage(
         assembly_binary,
-        dir_output + "/" + case + "_raw_seg_" + seqseg_test_name + "_" + str(idx) + ".mha", True,
+        rec("segmentation_raw", dir_output + "/" + case + "_raw_seg_"
+            + seqseg_test_name + "_" + str(idx) + ".mha"), True,
     )
 
     assembly_binary = sf.keep_component_seeds(assembly_binary, initial_seeds)
@@ -390,18 +432,21 @@ def finish_plus_case(
         )
     sitk.WriteImage(
         assembly_binary,
-        dir_output0 + "/" + case + "_segmentation_" + str(n_steps_taken) + "_steps.mha", True,
+        rec("segmentation", dir_output0 + "/" + case + "_segmentation_"
+            + str(n_steps_taken) + "_steps.mha"), True,
     )
 
     assembly_surface = vf.evaluate_surface(assembly_binary, 1)
     vf.write_vtk_polydata(
         assembly_surface,
-        dir_output + "/" + case + "_surface_" + str(n_steps_taken) + "_steps.vtp",
+        rec("surface_nonsmooth", dir_output + "/" + case + "_surface_"
+            + str(n_steps_taken) + "_steps.vtp"),
     )
     surface_smooth = vf.smooth_polydata(assembly_surface)
     vf.write_vtk_polydata(
         surface_smooth,
-        dir_output0 + "/" + case + "_surface_" + str(n_steps_taken) + "_steps.vtp",
+        rec("surface", dir_output0 + "/" + case + "_surface_"
+            + str(n_steps_taken) + "_steps.vtp"),
     )
     if simvascular:
         write_simvascular_model(
@@ -416,18 +461,18 @@ def finish_plus_case(
 
     vf.write_vtk_polydata(
         final_surface,
-        dir_output + "/all_" + case + "_" + seqseg_test_name + "_" + str(idx) + "_"
-        + str(n_steps_taken) + "_surfaces.vtp",
+        rec("step_surfaces", dir_output + "/all_" + case + "_" + seqseg_test_name + "_"
+            + str(idx) + "_" + str(n_steps_taken) + "_surfaces.vtp"),
     )
     vf.write_vtk_polydata(
         final_centerline,
-        dir_output + "/all_" + case + "_" + seqseg_test_name + "_" + str(idx) + "_"
-        + str(n_steps_taken) + "_centerlines.vtp",
+        rec("step_centerlines", dir_output + "/all_" + case + "_" + seqseg_test_name + "_"
+            + str(idx) + "_" + str(n_steps_taken) + "_centerlines.vtp"),
     )
     vf.write_vtk_polydata(
         final_points,
-        dir_output + "/all_" + case + "_" + seqseg_test_name + "_" + str(idx) + "_"
-        + str(n_steps_taken) + "_points.vtp",
+        rec("step_points", dir_output + "/all_" + case + "_" + seqseg_test_name + "_"
+            + str(idx) + "_" + str(n_steps_taken) + "_points.vtp"),
     )
 
     if calc_global_centerline:
@@ -437,18 +482,23 @@ def finish_plus_case(
             nr_seeds=num_seeds,
             merge_method=global_config.get("CENTERLINE_MERGE_METHOD", "clean"),
         )
+        if outputs is not None:
+            outputs.note(centerline={"success": bool(success),
+                                     "n_targets": len(targets)})
         if success:
             vf.write_vtk_polydata(
                 global_centerline,
-                dir_output0 + "/" + case + "_centerline_" + str(n_steps_taken) + "_steps.vtp",
+                rec("centerline", dir_output0 + "/" + case + "_centerline_"
+                    + str(n_steps_taken) + "_steps.vtp"),
             )
             targets_pd = vf.points2polydata(
                 [target.tolist() for target in targets]
             )
             vf.write_vtk_polydata(
                 targets_pd,
-                dir_output + "/" + case + "_" + seqseg_test_name + "_" + str(idx) + "_"
-                + str(n_steps_taken) + "_targets.vtp",
+                rec("centerline_targets", dir_output + "/" + case + "_"
+                    + seqseg_test_name + "_" + str(idx) + "_" + str(n_steps_taken)
+                    + "_targets.vtp"),
             )
 
             if cap_surface_cent:
@@ -462,18 +512,20 @@ def finish_plus_case(
                 )
                 vf.write_vtk_polydata(
                     capped_surface,
-                    dir_output + "/" + case + "_" + seqseg_test_name + "_" + str(idx) + "_"
-                    + str(n_steps_taken) + "_capped_surface.vtp",
+                    rec("capped_surface", dir_output + "/" + case + "_"
+                        + seqseg_test_name + "_" + str(idx) + "_" + str(n_steps_taken)
+                        + "_capped_surface.vtp"),
                 )
                 sitk.WriteImage(
                     capped_seg,
-                    dir_output + "/" + case + "_" + str(n_steps_taken) + "_capped_seg.mha", True,
+                    rec("capped_segmentation", dir_output + "/" + case + "_"
+                        + str(n_steps_taken) + "_capped_seg.mha"), True,
                 )
 
     if global_config.get("PREVENT_RETRACE", False):
         final_inside_pts = vf.appendPolyData(inside_pts)
         vf.write_vtk_polydata(
             final_inside_pts,
-            dir_output + "/final_" + case + "_" + seqseg_test_name + "_" + str(idx) + "_"
-            + str(n_steps_taken) + "_inside_points.vtp",
+            rec("inside_points", dir_output + "/final_" + case + "_" + seqseg_test_name
+                + "_" + str(idx) + "_" + str(n_steps_taken) + "_inside_points.vtp"),
         )

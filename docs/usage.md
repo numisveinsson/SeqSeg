@@ -301,6 +301,19 @@ SeqSeg generates several output files for each processed case. Filenames include
 Per-case working directory (e.g. `results/3d_fullres_{case}/`):
 
 - `checkpoint/`: State needed by `seqseg run continue` (tree, assembly, counters)
+- `case.json`: Record of the case (see below)
+
+### Run records
+
+`seqseg run batch`, `seqseg run plus batch` and `seqseg run continue` also write records of what they did. They do not change where results go or what they are called.
+
+| File | Description |
+|------|-------------|
+| `{case_dir}/case.json` | One case: status, start and finish time, seconds, run parameters, steps taken, why tracing stopped, branch counts, whether the global centerline succeeded, every product written (path relative to `-outdir`, size in bytes), and the disk use of the case folder by subfolder, with any files no product entry names |
+| `{outdir}/summary.csv` | One row per case folder that has a `case.json`: status, steps, stop reason, branches, seconds, case-folder size in MB, and the segmentation, surface and centerline paths. Rewritten after every case |
+| `{outdir}/runs/{time}_{pid}.json` | One per batch or continue: command line, working folder, SeqSeg version and git commit, Python and platform, host, the batch arguments and the resolved config. Jobs that share `-outdir` each write their own file, and `case.json` names the one it came from |
+
+`case.json` says `running` while a case is traced and `done` when its files are written. A case that crashed or was stopped (out of memory, wall time) keeps `running`. When a case is run again, or continued, the earlier record moves into the `previous` list of the new one.
 
 **For debugging** (when `write_steps=1`):
 - `volumes/`: Local image patches

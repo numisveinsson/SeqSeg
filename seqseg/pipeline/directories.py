@@ -14,8 +14,9 @@ def create_case_directories(
     joined, so a missing slash does not glue the name onto the parent.
     """
     root = os.fspath(output_folder)
+    # The case folder may exist already (case.json is written first).
+    os.makedirs(root, exist_ok=True)
     directories = [
-        root,
         os.path.join(root, "errors"),
         os.path.join(root, "assembly"),
     ]
