@@ -26,6 +26,8 @@ Patch size follows the local radius (`VOLUME_SIZE_RATIO` in the YAML config, abo
 
 The command-line caps `-max_n_steps` (default 1000), `-max_n_branches` (default 100), and `-max_n_steps_per_branch` (default 100) end the run even if the vessel continues. The [tutorial](../seqseg/tutorial/tutorial.md) sets these much lower so the example finishes in a few minutes. A stopped run writes `{case_dir}/checkpoint/`; `seqseg run continue --case-dir … --extra-steps X` resumes from the next step (see [Usage](usage.md)).
 
+`-max_n_branches` counts branch starts. A branch whose first step fails is restarted: it leaves the tree but still counts toward the cap. The progress line shows both numbers (`40 branches (55 started)`), and the checkpoint's `manifest.json` has a `branch_summary` with branches kept, stubs (fewer than 3 steps), restarts, and a branch that holds only the step queued when the run stopped. `python -m seqseg.scripts.branch_stats <case_dir> …` prints these counts for finished runs, and flags branches whose steps mostly lie on an earlier branch (likely duplicates).
+
 ## Training Strategy
 
 ![Training Pipeline](https://raw.githubusercontent.com/numisveinsson/SeqSeg/main/seqseg/assets/seqseg_training.png)

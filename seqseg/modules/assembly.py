@@ -4,6 +4,7 @@ from .sitk_functions import (read_image, create_new, sitk_to_numpy,
 from .centerline import calc_centerline_fmm, calc_multi_component_centerlines
 from .vtk_functions import (write_vtk_polydata,
                             points2polydata, appendPolyData)
+from .branch_stats import summarize_branches, tracing_step_ids
 import numpy as np
 import os
 import SimpleITK as sitk
@@ -347,6 +348,12 @@ class VesselTree:
                     j += 1
             i += 1
         print(f"Number of pots after merge: {len(self.potential_branches)}")
+
+    def branch_summary(self, pending_step=None, branches_started=None):
+        """Counts of the branches in this tree (see ``branch_stats``)."""
+        return summarize_branches(self.branches, self.steps,
+                                  pending_step=pending_step,
+                                  branches_started=branches_started)
 
     def get_previous_n(self, branch, n):
 
@@ -763,7 +770,9 @@ class VesselTree:
         # branch number
         branch_number = np.zeros(len(self.steps))
         for i, branch in enumerate(self.branches):
-            for step in branch:
+            # A child's first id is its connector on the parent branch.
+            # It keeps the parent's label.
+            for step in tracing_step_ids(self.branches, i):
                 branch_number[step] = int(i)
         branch_number = branch_number.astype(int)
         # bifurcation
