@@ -15,6 +15,7 @@ from seqseg.config_models import AlgorithmConfig
 from seqseg.modules import sitk_functions as sf
 from seqseg.modules.assembly import create_step_dict
 from seqseg.modules.checkpoint import (
+    checkpoint_dir,
     load_checkpoint,
     seeds_to_lists,
     try_save_checkpoint,
@@ -25,6 +26,12 @@ from seqseg.modules.tracing import (
     trace_centerline_from_context,
 )
 from seqseg.pipeline.classic import finish_classic_case
+from seqseg.pipeline.records import (
+    CaseOutputs,
+    finish_case_record,
+    record_trace_logs,
+    write_run_record,
+)
 from seqseg.pipeline.plus import finish_plus_case
 
 
@@ -136,9 +143,28 @@ def run_continue(
     if force_cpu is None:
         force_cpu = bool(m.get("force_cpu", False))
 
+    dir_output0 = os.path.dirname(case_dir.rstrip(os.sep)) + os.sep
+    run_record = write_run_record(
+        dir_output0,
+        "continue",
+        {
+            "case_dir": case_dir,
+            "extra_steps": int(extra_steps),
+            "n_new_seeds": len(new_steps),
+            "max_n_branches": max_n_branches,
+            "max_n_steps_per_branch": max_n_steps_per_branch,
+            "force_cpu": force_cpu,
+            "config_overrides": config_overrides,
+        },
+        global_config,
+    )
+    outputs = CaseOutputs(case_dir, dir_output0, case, m["pipeline"], run_record)
+    outputs.note(continued_from_step=start_step)
+    outputs.start()
+
     debug = global_config.get("DEBUG", False)
     if not debug:
-        sys.stdout = open(case_dir + "out.txt", "a")
+        sys.stdout = open(outputs.record("log", case_dir + "out.txt"), "a")
     try:
         print(f"\nContinuing {case} from step {start_step} "
               f"({m['stop_reason']}) for {extra_steps} more steps, "
@@ -175,8 +201,10 @@ def run_continue(
             initial_seeds=seeds_to_lists(initial_seeds),
         )
         try_save_checkpoint(case_dir, tr, m, global_config, ckpt.start_seg)
+        if os.path.isdir(checkpoint_dir(case_dir)):
+            outputs.record("checkpoint", checkpoint_dir(case_dir))
+        record_trace_logs(outputs, case_dir)
 
-        dir_output0 = os.path.dirname(case_dir.rstrip(os.sep)) + os.sep
         common = dict(
             case=case,
             idx=m["idx"],
@@ -191,6 +219,7 @@ def run_continue(
             assembly_threshold=float(m["assembly_threshold"]),
             simvascular=bool(m["simvascular"]),
             start_time_global=t0,
+            outputs=outputs,
         )
         if m["pipeline"] == "plus":
             finish_plus_case(
@@ -208,6 +237,7 @@ def run_continue(
                 write_samples=bool(m["write_samples"]),
                 **common,
             )
+        finish_case_record(outputs, "done", tr=tr, params=m)
     finally:
         if not debug:
             sys.stdout.close()

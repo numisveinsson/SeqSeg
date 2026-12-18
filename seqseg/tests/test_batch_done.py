@@ -1,5 +1,7 @@
 """done.txt skipping for classic and plus trace batches."""
 
+import json
+import os
 import re
 from unittest.mock import MagicMock
 
@@ -12,6 +14,7 @@ from seqseg.pipeline.done import (
     read_done_cases,
 )
 from seqseg.pipeline.plus import run_plus_batch
+from seqseg.pipeline.records import read_case_json
 
 
 def test_case_name_from_seeds_or_centerline_sample():
@@ -449,3 +452,49 @@ def test_classic_list_sample_appends_image_stem(tmp_path, monkeypatch):
     text = (outdir / "done.txt").read_text(encoding="utf-8")
     assert re.fullmatch(r"S-008\t\d+\.\d{3} s\n", text)
     assert read_done_cases(str(outdir)) == {"S-008"}
+
+
+def _finish_writing_segmentation(fail_case=None):
+    def finish(tr, **kwargs):
+        if kwargs["case"] == fail_case:
+            raise RuntimeError("trace failed")
+        path = os.path.join(kwargs["dir_output0"], f"{kwargs['case']}_seg.mha")
+        with open(kwargs["outputs"].record("segmentation", path), "wb") as f:
+            f.write(b"seg")
+    return finish
+
+
+@pytest.mark.parametrize("kind", ["classic", "plus"])
+def test_batch_writes_case_records(tmp_path, monkeypatch, kind):
+    samples = [{"name": "3"}, {"name": "S-008"}]
+    outdir, data_dir = _prepare_dirs(tmp_path, kind, None)
+    traced = []
+    if kind == "plus":
+        _stub_plus(monkeypatch, samples, data_dir, traced)
+        monkeypatch.setattr("seqseg.pipeline.plus.finish_plus_case",
+                            _finish_writing_segmentation(fail_case="S-008"))
+        with pytest.raises(RuntimeError, match="trace failed"):
+            _run_plus(outdir, data_dir, samples, start=0, stop=2)
+    else:
+        _stub_classic(monkeypatch, traced)
+        monkeypatch.setattr("seqseg.pipeline.classic.finish_classic_case",
+                            _finish_writing_segmentation(fail_case="S-008"))
+        with pytest.raises(RuntimeError, match="trace failed"):
+            _run_classic(outdir, data_dir, samples, start=0, stop=2)
+
+    # process_init in the stub joins without a separator.
+    done_case = read_case_json(f"{outdir}3d_fullres_3")
+    assert done_case["status"] == "done"
+    assert done_case["pipeline"] == kind
+    assert done_case["params"]["pipeline"] == kind
+    assert done_case["files"]["segmentation"]["bytes"] == 3
+    failed_case = read_case_json(f"{outdir}3d_fullres_S-008")
+    assert failed_case["status"] == "running"
+
+    runs = os.listdir(outdir / "runs")
+    assert len(runs) == 1
+    assert done_case["run_record"] == os.path.join("runs", runs[0])
+    with open(outdir / "runs" / runs[0], encoding="utf-8") as f:
+        run = json.load(f)
+    assert run["pipeline"] == kind
+    assert run["params"]["max_step_size"] == 1
