@@ -56,6 +56,9 @@ repository = "https://github.com/numisveinsson/SeqSeg"
 [tool.setuptools]
 package-data = { "seqseg" = ["config/*.yaml", "config/sampler/*.yaml", "config/sampler/*.yml"] }
 
+[tool.setuptools.packages.find]
+include = ["seqseg*"]
+
 [project.optional-dependencies]
 dev = [
   "pytest>=7",
